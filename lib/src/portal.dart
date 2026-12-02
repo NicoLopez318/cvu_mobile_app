@@ -5,7 +5,9 @@ import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 
+import 'api.dart';
 import 'auth.dart';
+import 'model.dart';
 import 'style.dart';
 
 const pages = [
@@ -26,8 +28,9 @@ const pageIcons = [
 ];
 
 class Portal extends StatefulWidget {
-  const Portal({super.key, required this.studentId});
+  const Portal({super.key, required this.studentId, required this.state});
   final String studentId;
+  final AppState state;
   @override
   State<Portal> createState() => _PortalState();
 }
@@ -35,15 +38,32 @@ class Portal extends StatefulWidget {
 class _PortalState extends State<Portal> {
   int page = 0;
   bool overall = false, cameraBusy = false;
-  String name = 'Franco Fernandez', email = 'dev.fernandez@gmail.com';
-  String phone = '+639162071593', address = 'Urdaneta City, Pangasinan';
-  final preferences = [true, true, true];
-  String? inPhoto, outPhoto;
   String? profilePhoto;
+  String? inPhoto, outPhoto;
   DateTime? timeIn, timeOut;
   bool journalSubmitted = false;
   String taskDraft = '', hoursDraft = '', reflectionDraft = '';
   static const approved = 14, assigned = 20, daily = 6, dailyTarget = 8;
+
+  String get profileName => widget.state.profile?.name ?? 'Student';
+  String get profileEmail => widget.state.profile?.email ?? '';
+  String get profileStudentId =>
+      widget.state.profile?.studentId ?? widget.studentId;
+  String get profileCourse => widget.state.profile?.course ?? '';
+  String get profileYearLevel => widget.state.profile?.yearLevel ?? '';
+  String get profileOrganization =>
+      widget.state.profile?.organization ?? '';
+  int get profileXP => widget.state.profile?.xp ?? 0;
+  String? get profileAvatar => widget.state.profile?.avatar;
+  String? get profileUpdatedAt => widget.state.profile?.updatedAt;
+  bool? get profileTwoFactor => widget.state.profile?.twoFactor;
+
+  List<MobileRecord> get violationRecords =>
+      widget.state.records?.records ?? const [];
+  bool get studentIdConfirmed =>
+      widget.state.records?.studentIdConfirmed ?? false;
+
+  List<MobileEvent> get eventList => widget.state.events?.events ?? const [];
 
   void go(int index) => setState(() => page = index);
 
@@ -200,10 +220,14 @@ class _PortalState extends State<Portal> {
               contentPadding: EdgeInsets.zero,
               leading: const Icon(Icons.logout, color: Colors.red, size: 34),
               title: const Text('Log out', style: TextStyle(color: Colors.red)),
-              onTap: () => Navigator.of(context).pushAndRemoveUntil(
-                MaterialPageRoute<void>(builder: (_) => const AuthPage()),
-                (_) => false,
-              ),
+              onTap: () async {
+                await api.logout();
+                if (!mounted) return;
+                Navigator.of(context).pushAndRemoveUntil(
+                  MaterialPageRoute<void>(builder: (_) => const AuthPage()),
+                  (_) => false,
+                );
+              },
             ),
           ],
         ),
@@ -290,7 +314,9 @@ class _PortalState extends State<Portal> {
     ),
     child: ClipOval(
       child: profilePhoto == null
-          ? Image.asset('assets/ui/franco.png', fit: BoxFit.cover)
+          ? (profileAvatar != null && profileAvatar!.isNotEmpty
+              ? Image.network(profileAvatar!, fit: BoxFit.cover)
+              : Image.asset('assets/ui/franco.png', fit: BoxFit.cover))
           : Image.file(File(profilePhoto!), fit: BoxFit.cover),
     ),
   );
@@ -380,7 +406,7 @@ class _PortalState extends State<Portal> {
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text(
-                      name,
+                      profileName,
                       style: const TextStyle(
                         fontSize: 15,
                         fontWeight: FontWeight.w700,
@@ -389,7 +415,7 @@ class _PortalState extends State<Portal> {
                     gap(12),
                     const Caption('BSIT - 3rd Year', size: 10.5),
                     gap(5),
-                    Caption('Student ID: ${widget.studentId}', size: 10.5),
+                    Caption('Student ID: ${profileStudentId}', size: 10.5),
                   ],
                 ),
               ),
@@ -602,24 +628,24 @@ class _PortalState extends State<Portal> {
             padding: const EdgeInsets.fromLTRB(21, 15, 18, 4),
             child: heading('RECORD & NEXT STEP'),
           ),
-          recordStep(
-            Icons.speaker_notes_outlined,
-            'Recorded Offense',
-            'CV-2026-00021',
-            () => go(1),
-          ),
-          recordStep(
-            Icons.calendar_month_outlined,
-            'Community Service',
-            '6 hours left · Next: Aug 30',
-            () => go(2),
-          ),
-          recordStep(
-            Icons.shield_outlined,
-            'Final Verification',
-            'After required actions are completed',
-            null,
-          ),
+          if (violationRecords.isNotEmpty) ...[
+            recordStep(
+              Icons.speaker_notes_outlined,
+              'Recorded Offense',
+              violationRecords.first.number.isNotEmpty
+                  ? violationRecords.first.number
+                  : 'CV-2026-00021',
+              () => go(1),
+            ),
+            recordStep(
+              Icons.calendar_month_outlined,
+              'Community Service',
+              '6 hours left · Next: Aug 30',
+              () => go(2),
+            ),
+          ] else ...[
+            const Caption('No violation records on file.', size: 10),
+          ],
           const Divider(height: 1, color: Color(0xFF4F5260), thickness: .5),
           const Padding(
             padding: EdgeInsets.symmetric(vertical: 10, horizontal: 10),
@@ -699,7 +725,7 @@ class _PortalState extends State<Portal> {
         spacing: 10,
         runSpacing: 4,
         children: [
-          labelIcon(Icons.school_outlined, name, size: 9, color: Colors.white),
+          labelIcon(Icons.school_outlined, profileName, size: 9, color: Colors.white),
           labelIcon(
             Icons.school_outlined,
             'BSIT - 3rd Year',
@@ -708,7 +734,7 @@ class _PortalState extends State<Portal> {
           ),
           labelIcon(
             Icons.badge_outlined,
-            'Student ID: ${widget.studentId}',
+            'Student ID: ${profileStudentId}',
             size: 9,
             color: Colors.white,
           ),
@@ -716,111 +742,125 @@ class _PortalState extends State<Portal> {
       ),
     ),
     gap(),
-    PortalCard(
-      padding: 22,
-      bottomPadding: 12,
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          heading('CURRENT RECORD STATUS'),
-          gap(13),
-          Row(
-            children: [
-              const WarningMark(size: 70),
-              const SizedBox(width: 18),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    const Text(
-                      'Violation Record',
-                      style: TextStyle(
-                        color: amber,
-                        fontSize: 23,
-                        fontWeight: FontWeight.w600,
-                        letterSpacing: .3,
-                      ),
-                    ),
-                    gap(7),
-                    Wrap(
-                      spacing: 8,
-                      runSpacing: 6,
-                      children: [
-                        badge('MINOR OFFENSE', amber),
-                        badge('IN PROGRESS', blue),
-                      ],
-                    ),
-                  ],
-                ),
-              ),
-            ],
-          ),
-          gap(24),
-          const Divider(color: Color(0xFF4D4E59), thickness: .7),
-          gap(2),
-          LayoutBuilder(
-            builder: (_, c) => c.maxWidth < 320 || expandedText
-                ? Column(
+    if (violationRecords.isNotEmpty) ...[
+      PortalCard(
+        padding: 22,
+        bottomPadding: 12,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            heading('CURRENT RECORD STATUS'),
+            gap(13),
+            Row(
+              children: [
+                const WarningMark(size: 70),
+                const SizedBox(width: 18),
+                Expanded(
+                  child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      recordMeta(
-                        Icons.speaker_notes_outlined,
-                        'Record Number',
-                        'CV-2026-00021',
+                      const Text(
+                        'Violation Record',
+                        style: TextStyle(
+                          color: amber,
+                          fontSize: 23,
+                          fontWeight: FontWeight.w600,
+                          letterSpacing: .3,
+                        ),
                       ),
-                      gap(),
-                      recordMeta(
-                        Icons.calendar_month,
-                        'Date Recorded',
-                        'August 20, 2026',
-                      ),
-                      gap(),
-                      recordMeta(
-                        Icons.schedule,
-                        'Last Updated',
-                        'August 28, 2026 · 3:42 pm',
+                      gap(7),
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 6,
+                        children: [
+                          badge('MINOR OFFENSE', amber),
+                          badge('IN PROGRESS', blue),
+                        ],
                       ),
                     ],
-                  )
-                : Row(
-                    children: [
-                      Expanded(
-                        child: recordMeta(
+                  ),
+                ),
+              ],
+            ),
+            gap(24),
+            const Divider(color: Color(0xFF4D4E59), thickness: .7),
+            gap(2),
+            LayoutBuilder(
+              builder: (_, c) => c.maxWidth < 320 || expandedText
+                  ? Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        recordMeta(
                           Icons.speaker_notes_outlined,
                           'Record Number',
-                          'CV-2026-00021',
+                          violationRecords.first.number,
                         ),
-                      ),
-                      Expanded(
-                        child: recordMeta(
+                        gap(),
+                        recordMeta(
                           Icons.calendar_month,
                           'Date Recorded',
-                          'August 20, 2026',
+                          violationRecords.first.attendance.isNotEmpty
+                              ? violationRecords.first.attendance.first.timeIn != null
+                                  ? '${violationRecords.first.attendance.first.timeIn!.month}/${violationRecords.first.attendance.first.timeIn!.day}/${violationRecords.first.attendance.first.timeIn!.year}'
+                                  : 'August 20, 2026'
+                              : 'August 20, 2026',
                         ),
-                      ),
-                      Expanded(
-                        child: recordMeta(
+                        gap(),
+                        recordMeta(
                           Icons.schedule,
                           'Last Updated',
                           'August 28, 2026 · 3:42 pm',
                         ),
-                      ),
-                    ],
-                  ),
-          ),
-          gap(12),
-          Center(
-            child: SizedBox(
-              width: 177,
-              child: FilledButton(
-                onPressed: fullRecord,
-                child: const Text('View Full Record'),
+                      ],
+                    )
+                  : Row(
+                      children: [
+                        Expanded(
+                          child: recordMeta(
+                            Icons.speaker_notes_outlined,
+                            'Record Number',
+                            violationRecords.first.number,
+                          ),
+                        ),
+                        Expanded(
+                          child: recordMeta(
+                            Icons.calendar_month,
+                            'Date Recorded',
+                            'August 20, 2026',
+                          ),
+                        ),
+                        Expanded(
+                          child: recordMeta(
+                            Icons.schedule,
+                            'Last Updated',
+                            'August 28, 2026 · 3:42 pm',
+                          ),
+                        ),
+                      ],
+                    ),
+            ),
+            gap(12),
+            Center(
+              child: SizedBox(
+                width: 177,
+                child: FilledButton(
+                  onPressed: fullRecord,
+                  child: const Text('View Full Record'),
+                ),
               ),
             ),
-          ),
-        ],
+          ],
+        ),
       ),
-    ),
+    ] else ...[
+      const PortalCard(
+        padding: 22,
+        glow: true,
+        child: Center(
+          child: Caption('No violation records on file.', size: 12),
+        ),
+      ),
+    ],
     gap(),
     PortalCard(
       padding: 22,
@@ -1560,10 +1600,10 @@ class _PortalState extends State<Portal> {
         children: [
           heading('PERSONAL INFORMATION'),
           gap(13),
-          row('Full Name', name),
-          row('University Email', email),
-          row('Mobile Number', phone),
-          row('Address', address),
+          row('Full Name', profileName),
+          row('University Email', profileEmail.isNotEmpty ? profileEmail : 'Not provided'),
+          row('Mobile Number', 'Not provided'),
+          row('Address', 'Not provided'),
           const Divider(thickness: 2),
           gap(7),
           Center(
@@ -1584,8 +1624,8 @@ class _PortalState extends State<Portal> {
         children: [
           heading('ACADEMIC INFORMATION'),
           gap(21),
-          row('Program', 'BS Information Technology'),
-          row('Year Level', '3rd Year'),
+          row('Program', profileCourse.isNotEmpty ? profileCourse : 'Not provided'),
+          row('Year Level', profileYearLevel.isNotEmpty ? profileYearLevel : 'Not provided'),
           row('Academic Year', '2026–2027'),
           row('Semester', '1st Semester'),
           const Divider(thickness: 2),
@@ -1602,15 +1642,23 @@ class _PortalState extends State<Portal> {
         children: [
           heading('Record History'),
           gap(34),
-          InkWell(
-            onTap: fullRecord,
-            child: const Row(
-              children: [
-                Expanded(child: Caption('CV-2026-00021', size: 11)),
-                Text('Minor Offense', style: TextStyle(fontSize: 11)),
-              ],
-            ),
-          ),
+          if (violationRecords.isNotEmpty) ...[
+            for (var record in violationRecords)
+              InkWell(
+                onTap: () => fullRecord(),
+                child: Padding(
+                  padding: const EdgeInsets.only(bottom: 16),
+                  child: Row(
+                    children: [
+                      Expanded(child: Caption(record.number, size: 11)),
+                      Text(record.offense.isNotEmpty ? record.offense : 'Minor Offense', style: TextStyle(fontSize: 11)),
+                    ],
+                  ),
+                ),
+              ),
+          ] else ...[
+            const Caption('No violation records on file.', size: 11),
+          ],
           const SizedBox(height: 202),
         ],
       ),
@@ -1620,13 +1668,13 @@ class _PortalState extends State<Portal> {
     crossAxisAlignment: CrossAxisAlignment.start,
     children: [
       Text(
-        name,
+        profileName,
         style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
       ),
       gap(9),
-      const Caption('BS Information technology · 3rd year', size: 10.5),
+      Caption('${profileCourse.isNotEmpty ? profileCourse : 'BS Information technology'} · ${profileYearLevel.isNotEmpty ? profileYearLevel : '3rd year'}', size: 10.5),
       gap(6),
-      Caption('Student ID: ${widget.studentId}', size: 10.5),
+      Caption('Student ID: ${profileStudentId}', size: 10.5),
       gap(13),
       const SizedBox(width: 127, child: Divider(thickness: 2)),
       gap(13),
@@ -1636,10 +1684,10 @@ class _PortalState extends State<Portal> {
 
   Future<void> editProfile() async {
     final controllers = [
-      name,
-      email,
-      phone,
-      address,
+      profileName,
+      profileEmail,
+      'Not provided',
+      'Not provided',
     ].map((text) => TextEditingController(text: text)).toList();
     final labels = [
       'Full name',
@@ -1689,12 +1737,6 @@ class _PortalState extends State<Portal> {
           FilledButton(
             onPressed: () {
               if (!form.currentState!.validate()) return;
-              setState(() {
-                name = controllers[0].text.trim();
-                email = controllers[1].text.trim();
-                phone = controllers[2].text.trim();
-                address = controllers[3].text.trim();
-              });
               Navigator.pop(dialog);
             },
             child: const Text('Save'),
@@ -1751,19 +1793,19 @@ class _PortalState extends State<Portal> {
                     child: Transform.scale(
                       scale: .7,
                       child: Switch(
-                        value: preferences[i],
+                        value: true,
                         activeThumbColor: Colors.white,
                         activeTrackColor: electric,
                         trackOutlineColor: const WidgetStatePropertyAll(
                           Colors.transparent,
                         ),
-                        onChanged: (v) => setState(() => preferences[i] = v),
+                        onChanged: (_) {},
                       ),
                     ),
                   ),
                   const SizedBox(width: 7),
-                  Text(
-                    preferences[i] ? 'ON' : 'OFF',
+                  const Text(
+                    'ON',
                     style: const TextStyle(
                       fontSize: 14,
                       fontWeight: FontWeight.w400,
@@ -1799,7 +1841,10 @@ class _PortalState extends State<Portal> {
                   crossAxisAlignment: WrapCrossAlignment.center,
                   children: [
                     const Text('Password', style: TextStyle(fontSize: 15)),
-                    const Caption('Last changed June 18, 2026', size: 10.5),
+                    Caption(
+                      'Last changed ${profileUpdatedAt != null ? profileUpdatedAt!.substring(0, 10) : 'Not available'}',
+                      size: 10.5,
+                    ),
                   ],
                 ),
               ),
@@ -1819,9 +1864,9 @@ class _PortalState extends State<Portal> {
                 ),
               ),
               const SizedBox(width: 8),
-              const Text(
-                'ENABLED',
-                style: TextStyle(color: green, fontSize: 10.5),
+              Text(
+                profileTwoFactor == true ? 'ENABLED' : 'DISABLED',
+                style: TextStyle(color: profileTwoFactor == true ? green : muted, fontSize: 10.5),
               ),
             ],
           ),

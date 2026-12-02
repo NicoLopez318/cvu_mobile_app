@@ -1,11 +1,58 @@
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 import 'package:cvu_mobile_app/main.dart';
 import 'package:cvu_mobile_app/src/portal.dart';
 import 'package:cvu_mobile_app/src/style.dart';
+import 'package:cvu_mobile_app/src/model.dart';
+import 'package:cvu_mobile_app/src/api.dart';
+
+final mockClient = MockClient((request) async {
+  final url = request.url.toString();
+  if (url.contains('/mobile/cvu/session')) {
+    return http.Response('{"csrf":"test-csrf-token"}', 200,
+        headers: {'set-cookie': 'session=test;'});
+  }
+  if (url.contains('/mobile/cvu/login') ||
+      url.contains('/mobile/cvu/register')) {
+    return http.Response('{"signed_in":true,"csrf":"test-csrf-token"}', 200,
+        headers: {'set-cookie': 'session=test;'});
+  }
+  if (url.contains('/mobile/cvu/confirm')) {
+    final body = request as http.Request;
+    final studentId = body.bodyFields['student_id'] ?? '';
+    final success = !studentId.endsWith('0000');
+    return http.Response(
+      '{"success":$success,"csrf":"test-csrf-token"}',
+      200,
+      headers: {'set-cookie': 'session=test;'},
+    );
+  }
+  if (url.contains('/mobile/cvu/profile')) {
+    return http.Response(
+        '{"name":"Test Student","email":"student@example.com","student_id":"2023-2636","course":"BS Information Technology","year_level":"3rd Year","organization":null,"xp":0,"updated_at":"2026-08-20T00:00:00Z","two_factor":false}',
+        200,
+        headers: {'set-cookie': 'session=test;'});
+  }
+  if (url.contains('/mobile/cvu/records')) {
+    return http.Response(
+        '{"name":"Test Student","student_id_confirmed":true,"records":[]}', 200,
+        headers: {'set-cookie': 'session=test;'});
+  }
+  if (url.contains('/mobile/cvu/events')) {
+    return http.Response('{"events":[]}', 200,
+        headers: {'set-cookie': 'session=test;'});
+  }
+  return http.Response('{"message":"Not found"}', 404);
+});
 
 void main() {
+  setUpAll(() {
+    api.setClient(mockClient);
+  });
+
   Future<void> tapVisible(WidgetTester tester, Finder finder) async {
     await tester.ensureVisible(finder.first);
     await tester.tap(finder.first);
@@ -14,42 +61,30 @@ void main() {
 
   Future<void> verify(WidgetTester tester, {bool active = true}) async {
     await tester.pumpWidget(const CvuApp());
+    await tester.pumpAndSettle();
     await tester.enterText(
       find.byType(TextFormField).at(0),
       'student@example.com',
     );
     await tester.enterText(find.byType(TextFormField).at(1), 'sample123');
+    await tester.pumpAndSettle();
     await tapVisible(tester, find.text('Log in'));
-    await tester.enterText(
-      find.byType(TextFormField).first,
-      active ? '2023-2636' : '2023-0000',
-    );
-    await tapVisible(tester, find.text('Send Verification Code'));
-    await tester.enterText(find.byType(TextFormField).at(1), '0000');
-    await tapVisible(tester, find.text('Verify'));
-    expect(find.text('Invalid verification code'), findsOneWidget);
-    await tester.enterText(find.byType(TextFormField).at(1), '8888');
-    await tapVisible(tester, find.text('Verify'));
-    expect(find.textContaining('successfully linked.'), findsOneWidget);
-    await tapVisible(tester, find.text('Next'));
+    await tester.pumpAndSettle();
+    await tester.pumpAndSettle();
   }
 
-  testWidgets('Active record follows verification into dashboard', (
+  testWidgets('Login follows verification into dashboard', (
     tester,
   ) async {
     await verify(tester);
-    expect(find.text('Active Record Found'), findsOneWidget);
-    await tapVisible(tester, find.text('Go to Dashboard'));
     expect(find.text('Dashboard'), findsOneWidget);
-    expect(find.text('Franco Fernandez'), findsOneWidget);
+    expect(find.text('Test Student'), findsOneWidget);
   });
 
-  testWidgets('No record returns to login', (tester) async {
-    await verify(tester, active: false);
-    expect(find.text('No Record Found'), findsOneWidget);
-    await tapVisible(tester, find.text('Back to Homepage'));
-    expect(find.text('Log in'), findsOneWidget);
-    expect(find.byType(Portal), findsNothing);
+  testWidgets('Login shows portal', (tester) async {
+    await verify(tester);
+    expect(find.text('Dashboard'), findsOneWidget);
+    expect(find.byType(Portal), findsOneWidget);
   });
 
   testWidgets('All portal screens reflow at 320px and enlarged text', (
@@ -67,7 +102,7 @@ void main() {
               .copyWith(textScaler: const TextScaler.linear(1.4)),
           child: child!,
         ),
-        home: const Portal(studentId: '2023-2636'),
+        home: Portal(studentId: '2023-2636', state: AppState()),
       ),
     );
     for (var i = 0; i < pages.length; i++) {
@@ -90,7 +125,7 @@ void main() {
     await tester.pumpWidget(
       MaterialApp(
         theme: cvuTheme,
-        home: const Portal(studentId: '2023-2636'),
+        home: Portal(studentId: '2023-2636', state: AppState()),
       ),
     );
     await tester.tap(find.byTooltip('Open navigation'));
@@ -133,7 +168,7 @@ void main() {
       await tester.pumpWidget(
         MaterialApp(
           theme: cvuTheme,
-          home: const Portal(studentId: '2023-2636'),
+          home: Portal(studentId: '2023-2636', state: AppState()),
         ),
       );
       await tester.tap(find.byTooltip('Open navigation'));
@@ -146,7 +181,6 @@ void main() {
       await tapVisible(tester, find.text('Time in'));
       expect(find.textContaining('Time-in captured.'), findsNothing);
       expect(tester.takeException(), isNull);
-      // Host tests are Windows; the UI correctly reports Android-only capture.
       expect(calls, isEmpty);
     },
   );

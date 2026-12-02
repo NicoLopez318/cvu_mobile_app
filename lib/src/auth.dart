@@ -1,10 +1,13 @@
 import 'package:material_ui/material_ui.dart';
 
+import 'api.dart';
+import 'model.dart';
 import 'portal.dart';
 import 'style.dart';
 
 class AuthPage extends StatefulWidget {
-  const AuthPage({super.key});
+  const AuthPage({super.key, this.state});
+  final AppState? state;
   @override
   State<AuthPage> createState() => _AuthPageState();
 }
@@ -23,6 +26,8 @@ class _AuthPageState extends State<AuthPage> {
       sent = false,
       activeRecord = true;
   int stage = 0;
+  bool busy = false;
+  String? _error;
   @override
   void dispose() {
     for (final c in [email, username, password, confirm, student, code]) {
@@ -134,7 +139,7 @@ class _AuthPageState extends State<AuthPage> {
   }) => SizedBox(
     width: width ?? double.infinity,
     child: FilledButton(
-      onPressed: onTap,
+      onPressed: busy ? null : onTap,
       style: FilledButton.styleFrom(
         backgroundColor: orange,
         foregroundColor: Colors.white,
@@ -150,6 +155,180 @@ class _AuthPageState extends State<AuthPage> {
       child: Text(text, textAlign: TextAlign.center),
     ),
   );
+
+  Future<void> _submit() async {
+    if (!form.currentState!.validate()) return;
+
+    setState(() {
+      busy = true;
+      _error = null;
+    });
+
+    if (signup) {
+      final result = await api.register(
+        email: email.text.trim(),
+        username: username.text.trim(),
+        password: password.text,
+      );
+
+      if (!mounted) return;
+      setState(() => busy = false);
+
+      if (result.signedIn || result.challengeRequired) {
+        if (result.challengeRequired) {
+          setState(() => _error = 'A verification challenge was sent to your email. Please check your inbox.');
+        } else {
+          setState(() {
+            stage = 1;
+            sent = false;
+            code.clear();
+          });
+        }
+        return;
+      }
+
+      setState(() {
+        _error = result.error ?? 'Unable to create account. Please try again.';
+      });
+      return;
+    }
+
+    final result = await api.login(
+      login: email.text.trim(),
+      password: password.text,
+      remember: remember,
+    );
+
+    if (!mounted) return;
+
+    if (result.challengeRequired) {
+      setState(() => busy = false);
+      setState(() => _error = 'A verification challenge was sent to your email. Please check your inbox.');
+      return;
+    }
+
+    if (result.signedIn) {
+      if (!mounted) return;
+      await widget.state?.load();
+      if (!mounted) return;
+      _openApp();
+      return;
+    }
+
+    setState(() {
+      busy = false;
+      _error = result.error ?? 'Unable to sign in. Please try again.';
+    });
+  }
+
+  void _openApp() {
+    final s = widget.state ?? AppState();
+    Navigator.of(context).pushReplacement(
+      MaterialPageRoute<void>(
+        builder: (_) => Portal(studentId: s.profile?.studentId ?? '', state: s),
+      ),
+    );
+  }
+
+  Future<void> _forgotPassword() async {
+    final emailCtrl = TextEditingController(text: email.text);
+    final formKey = GlobalKey<FormState>();
+    String? dialogError;
+    bool sending = false;
+    bool sent = false;
+
+    await showDialog<void>(
+      context: context,
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (dialogContext, setDialogState) => AlertDialog(
+          title: const Text('Forgot password'),
+          content: Form(
+            key: formKey,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (!sent) ...[
+                  const Text(
+                    'A reset link will be sent to your email address.',
+                  ),
+                  const SizedBox(height: 16),
+                  TextFormField(
+                    controller: emailCtrl,
+                    keyboardType: TextInputType.emailAddress,
+                    autofocus: true,
+                    decoration: const InputDecoration(labelText: 'Email'),
+                    validator: (v) {
+                      if (v == null || v.trim().isEmpty) return 'Email is required';
+                      if (!RegExp(r'^[^\s@]+@[^\s@]+\.[^\s@]+$').hasMatch(v.trim())) return 'Enter a valid email';
+                      return null;
+                    },
+                  ),
+                ] else ...[
+                  const Text(
+                    'If an account exists for this email, a password reset link has been sent.',
+                    textAlign: TextAlign.center,
+                  ),
+                ],
+                if (dialogError != null)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 8),
+                    child: Text(
+                      dialogError!,
+                      style: const TextStyle(color: Color(0xFFFF6A6A)),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+          actions: [
+            if (!sent)
+              TextButton(
+                onPressed: sending ? null : () => Navigator.pop(dialogContext),
+                child: const Text('Close'),
+              ),
+            if (sent)
+              TextButton(
+                onPressed: () => Navigator.pop(dialogContext),
+                child: const Text('Done'),
+              ),
+            if (!sent)
+              FilledButton(
+                onPressed: sending
+                    ? null
+                    : () async {
+                        if (!formKey.currentState!.validate()) return;
+                        setDialogState(() {
+                          sending = true;
+                          dialogError = null;
+                        });
+                        final result = await api.forgotPassword(
+                          email: emailCtrl.text.trim(),
+                        );
+                        if (!dialogContext.mounted) return;
+                        setDialogState(() => sending = false);
+                        if (result.ok) {
+                          setDialogState(() => sent = true);
+                        } else {
+                          setDialogState(() {
+                            dialogError = result.error ?? 'Unable to send reset link.';
+                          });
+                        }
+                      },
+                child: sending
+                    ? const SizedBox(
+                        width: 18,
+                        height: 18,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : const Text('Send'),
+              ),
+          ],
+        ),
+      ),
+    );
+    await Future<void>.delayed(const Duration(milliseconds: 300));
+    emailCtrl.dispose();
+  }
 
   @override
   Widget build(BuildContext context) => Theme(
@@ -268,10 +447,7 @@ class _AuthPageState extends State<AuthPage> {
                   ],
                 ),
                 TextButton(
-                  onPressed: () => notice(
-                    context,
-                    'Password recovery requires a connected account service.',
-                  ),
+                  onPressed: busy ? null : _forgotPassword,
                   style: TextButton.styleFrom(
                     padding: EdgeInsets.zero,
                     foregroundColor: Colors.white,
@@ -285,9 +461,20 @@ class _AuthPageState extends State<AuthPage> {
             ),
             const SizedBox(height: 40),
           ],
-          action(signup ? 'Create Account' : 'Log in', () {
-            if (form.currentState!.validate()) setState(() => stage = 1);
-          }),
+          if (_error != null)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 16),
+              child: Text(
+                _error!,
+                style: const TextStyle(
+                  color: Color(0xFFFF6A6A),
+                  fontSize: 12,
+                  fontFamily: 'Roboto',
+                ),
+                textAlign: TextAlign.center,
+              ),
+            ),
+          action(signup ? 'Create Account' : 'Log in', () async { await _submit(); }),
           const Padding(
             padding: EdgeInsets.symmetric(vertical: 10),
             child: Text(
@@ -297,7 +484,7 @@ class _AuthPageState extends State<AuthPage> {
             ),
           ),
           OutlinedButton.icon(
-            onPressed: () => notice(
+            onPressed: busy ? null : () => notice(
               context,
               'Google sign-in requires account services. Use the email form for this preview.',
             ),
@@ -464,7 +651,7 @@ class _AuthPageState extends State<AuthPage> {
                       Center(
                         child: action(
                           'Verify',
-                          () {
+                          () async {
                             if (!sent) {
                               notice(
                                 context,
@@ -473,12 +660,23 @@ class _AuthPageState extends State<AuthPage> {
                               return;
                             }
                             if (form.currentState!.validate()) {
-                              setState(() {
-                                activeRecord = !student.text.trim().endsWith(
-                                  '0000',
-                                );
-                                stage = 2;
-                              });
+                              setState(() => busy = true);
+                              final result = await api.confirmStudent(
+                                studentId: student.text.trim(),
+                              );
+                              if (!mounted) return;
+                              setState(() => busy = false);
+                              if (result.signedIn || result.ok) {
+                                setState(() {
+                                  activeRecord = true;
+                                  stage = 2;
+                                });
+                              } else {
+                                setState(() {
+                                  activeRecord = false;
+                                  stage = 2;
+                                });
+                              }
                             }
                           },
                           width: 98,
@@ -552,7 +750,7 @@ class _AuthPageState extends State<AuthPage> {
                           Navigator.of(context).pushReplacement(
                             MaterialPageRoute<void>(
                               builder: (_) =>
-                                  Portal(studentId: student.text.trim()),
+                                  Portal(studentId: student.text.trim(), state: widget.state ?? AppState()),
                             ),
                           );
                         }
