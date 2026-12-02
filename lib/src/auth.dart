@@ -1,0 +1,597 @@
+import 'package:material_ui/material_ui.dart';
+
+import 'portal.dart';
+import 'style.dart';
+
+class AuthPage extends StatefulWidget {
+  const AuthPage({super.key});
+  @override
+  State<AuthPage> createState() => _AuthPageState();
+}
+
+class _AuthPageState extends State<AuthPage> {
+  final form = GlobalKey<FormState>();
+  final email = TextEditingController(),
+      username = TextEditingController(),
+      password = TextEditingController(),
+      confirm = TextEditingController(),
+      student = TextEditingController(),
+      code = TextEditingController();
+  bool signup = false,
+      hidden = true,
+      remember = false,
+      sent = false,
+      activeRecord = true;
+  int stage = 0;
+  @override
+  void dispose() {
+    for (final c in [email, username, password, confirm, student, code]) {
+      c.dispose();
+    }
+    super.dispose();
+  }
+
+  String? validate(String label, String? value) {
+    final text = value?.trim() ?? '';
+    if (text.isEmpty) return '$label is required';
+    if (label == 'Email' &&
+        !RegExp(r'^[^\s@]+@[^\s@]+\.[^\s@]+$').hasMatch(text)) {
+      return 'Enter a valid email address';
+    }
+    if (label == 'Password' && text.length < 6) {
+      return 'Use at least 6 characters';
+    }
+    if (label == 'Confirm password' && value != password.text) {
+      return 'Passwords do not match';
+    }
+    if (label == 'Verification Code' && text != '8888') {
+      return 'Invalid verification code';
+    }
+    if (label == 'Student ID' && !RegExp(r'^\d{4}-?\d{4,}$').hasMatch(text)) {
+      return 'Use a student ID such as 2023-2636';
+    }
+    return null;
+  }
+
+  Widget input(
+    String label,
+    TextEditingController controller, {
+    bool secret = false,
+    bool small = false,
+  }) => TextFormField(
+    controller: controller,
+    obscureText: secret && hidden,
+    style: TextStyle(fontFamily: 'Roboto', fontSize: small ? 12 : 14),
+    keyboardType: label == 'Email'
+        ? TextInputType.emailAddress
+        : label == 'Verification Code'
+        ? TextInputType.number
+        : TextInputType.text,
+    decoration: InputDecoration(
+      isDense: true,
+      filled: false,
+      hintText: label == 'Student ID'
+          ? '2023 - 2020'
+          : label == 'Verification Code'
+          ? '8888'
+          : label == 'Confirm password'
+          ? 'Enter your password'
+          : 'Enter your ${label.toLowerCase()}',
+      hintStyle: TextStyle(
+        fontFamily: 'Roboto',
+        fontSize: small ? 12 : 14,
+        color: const Color(0xFFB8C5E6),
+      ),
+      contentPadding: EdgeInsets.symmetric(
+        horizontal: small ? 12 : 20,
+        vertical: small ? 9 : 13.5,
+      ),
+      enabledBorder: OutlineInputBorder(
+        borderRadius: BorderRadius.circular(8),
+        borderSide: const BorderSide(color: Colors.white),
+      ),
+      focusedBorder: OutlineInputBorder(
+        borderRadius: BorderRadius.circular(8),
+        borderSide: const BorderSide(color: Colors.white, width: 1.5),
+      ),
+      suffixIconConstraints: const BoxConstraints(minHeight: 40, minWidth: 40),
+      suffixIcon: secret
+          ? IconButton(
+              onPressed: () => setState(() => hidden = !hidden),
+              icon: Icon(
+                hidden
+                    ? Icons.visibility_off_outlined
+                    : Icons.visibility_outlined,
+                size: 18,
+                color: const Color(0xFFB8C5E6),
+              ),
+            )
+          : null,
+    ),
+    validator: (v) => validate(label, v),
+  );
+  Widget field(
+    String label,
+    TextEditingController controller, {
+    bool secret = false,
+    double bottom = 20,
+  }) => Padding(
+    padding: EdgeInsets.only(bottom: bottom),
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(label, style: const TextStyle(fontFamily: 'Roboto', fontSize: 16)),
+        const SizedBox(height: 5),
+        input(label, controller, secret: secret),
+      ],
+    ),
+  );
+  Widget action(
+    String text,
+    VoidCallback onTap, {
+    double? width,
+    double height = 47,
+  }) => SizedBox(
+    width: width ?? double.infinity,
+    child: FilledButton(
+      onPressed: onTap,
+      style: FilledButton.styleFrom(
+        backgroundColor: orange,
+        foregroundColor: Colors.white,
+        minimumSize: Size(0, height),
+        padding: const EdgeInsets.symmetric(horizontal: 12),
+        textStyle: TextStyle(
+          fontFamily: 'Roboto',
+          fontSize: height <= 33 ? 11 : 14,
+          fontWeight: FontWeight.w500,
+        ),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(7)),
+      ),
+      child: Text(text, textAlign: TextAlign.center),
+    ),
+  );
+
+  @override
+  Widget build(BuildContext context) => Theme(
+    data: cvuTheme.copyWith(
+      textTheme: cvuTheme.textTheme.apply(fontFamily: 'Roboto'),
+    ),
+    child: Scaffold(
+      backgroundColor: const Color(0xFF223E94),
+      body: Stack(
+        children: [
+          const Positioned.fill(child: CustomPaint(painter: _AuthWave())),
+          SafeArea(
+            child: LayoutBuilder(
+              builder: (context, constraints) => SingleChildScrollView(
+                child: ConstrainedBox(
+                  constraints: BoxConstraints(minHeight: constraints.maxHeight),
+                  child: Center(
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 412),
+                      child: stage == 0
+                          ? credentials()
+                          : verification(constraints.maxHeight),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    ),
+  );
+
+  Widget credentials() => Padding(
+    padding: const EdgeInsets.fromLTRB(36, 76, 36, 28),
+    child: Form(
+      key: form,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          const Text.rich(
+            TextSpan(
+              children: [
+                TextSpan(
+                  text: 'i',
+                  style: TextStyle(color: Color(0xFF091837)),
+                ),
+                TextSpan(text: 'Serve'),
+              ],
+            ),
+            textAlign: TextAlign.center,
+            style: TextStyle(
+              fontFamily: 'Roboto',
+              fontSize: 42,
+              height: 1.2,
+              fontWeight: FontWeight.w700,
+              letterSpacing: -1.7,
+            ),
+          ),
+          const SizedBox(height: 32),
+          Text(
+            signup ? 'Lead. Connect. Achieve.' : 'Level Up Your Campus Journey',
+            textAlign: TextAlign.center,
+            style: const TextStyle(fontFamily: 'Roboto', fontSize: 15),
+          ),
+          const SizedBox(height: 7),
+          const Text(
+            'Designed to simplify student participation,\ncommunication, and campus engagement.',
+            textAlign: TextAlign.center,
+            style: TextStyle(
+              fontFamily: 'Roboto',
+              color: Color(0xFFB8C5E6),
+              fontSize: 13,
+              height: 2.25,
+            ),
+          ),
+          SizedBox(height: signup ? 37 : 105),
+          Text(
+            signup ? 'Create your\nAccount' : 'Welcome\nBack',
+            style: const TextStyle(
+              fontFamily: 'Roboto',
+              fontSize: 32,
+              fontWeight: FontWeight.w700,
+              height: 1.12,
+              letterSpacing: -1.5,
+            ),
+          ),
+          SizedBox(height: signup ? 14 : 27),
+          field('Email', email),
+          if (signup) field('Username', username),
+          field('Password', password, secret: true, bottom: signup ? 20 : 0),
+          if (signup)
+            field('Confirm password', confirm, secret: true, bottom: 14),
+          if (!signup) ...[
+            Wrap(
+              alignment: WrapAlignment.spaceBetween,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    SizedBox(
+                      width: 16,
+                      child: Checkbox(
+                        value: remember,
+                        onChanged: (v) => setState(() => remember = v!),
+                        side: const BorderSide(color: Colors.white),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(3),
+                        ),
+                        visualDensity: VisualDensity.compact,
+                      ),
+                    ),
+                    const SizedBox(width: 5),
+                    const Text('Remember me', style: TextStyle(fontSize: 12)),
+                  ],
+                ),
+                TextButton(
+                  onPressed: () => notice(
+                    context,
+                    'Password recovery requires a connected account service.',
+                  ),
+                  style: TextButton.styleFrom(
+                    padding: EdgeInsets.zero,
+                    foregroundColor: Colors.white,
+                  ),
+                  child: const Text(
+                    'Forgot Password',
+                    style: TextStyle(fontSize: 12, fontFamily: 'Roboto'),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 40),
+          ],
+          action(signup ? 'Create Account' : 'Log in', () {
+            if (form.currentState!.validate()) setState(() => stage = 1);
+          }),
+          const Padding(
+            padding: EdgeInsets.symmetric(vertical: 10),
+            child: Text(
+              'Or',
+              textAlign: TextAlign.center,
+              style: TextStyle(fontSize: 14),
+            ),
+          ),
+          OutlinedButton.icon(
+            onPressed: () => notice(
+              context,
+              'Google sign-in requires account services. Use the email form for this preview.',
+            ),
+            style: OutlinedButton.styleFrom(
+              foregroundColor: Colors.white,
+              side: const BorderSide(color: Colors.white),
+              minimumSize: const Size(0, 47),
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(8),
+              ),
+            ),
+            icon: Image.asset('assets/ui/google.png', width: 20, height: 20),
+            label: const Text(
+              'Sign in with Google',
+              style: TextStyle(
+                fontSize: 14,
+                fontFamily: 'Roboto',
+                fontWeight: FontWeight.w500,
+              ),
+            ),
+          ),
+          Wrap(
+            alignment: WrapAlignment.center,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            spacing: 8,
+            children: [
+              Text(
+                signup ? 'Already have an Account?' : 'Don’t have an Account?',
+                style: const TextStyle(
+                  fontFamily: 'Roboto',
+                  fontSize: 12,
+                  fontWeight: FontWeight.w500,
+                ),
+              ),
+              TextButton(
+                onPressed: () => setState(() {
+                  signup = !signup;
+                  form.currentState?.reset();
+                }),
+                style: TextButton.styleFrom(
+                  minimumSize: const Size(0, 32),
+                  padding: EdgeInsets.zero,
+                ),
+                child: Text(
+                  signup ? 'Login' : 'Sign up',
+                  style: const TextStyle(
+                    fontFamily: 'Roboto',
+                    color: orange,
+                    fontSize: 12,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
+    ),
+  );
+
+  Widget verification(double viewportHeight) => Padding(
+    padding: EdgeInsets.fromLTRB(31, 32, 31, stage == 1 ? 42 : 76),
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      mainAxisAlignment: MainAxisAlignment.center,
+      children: [
+        if (stage == 1)
+          const Text(
+            'Verify Student Account',
+            style: TextStyle(
+              fontFamily: 'Roboto',
+              fontSize: 20,
+              fontWeight: FontWeight.w700,
+              letterSpacing: -.7,
+            ),
+          ),
+        Container(
+          constraints: const BoxConstraints(minHeight: 275),
+          padding: EdgeInsets.symmetric(
+            horizontal: stage == 1 ? 40 : 16,
+            vertical: 18,
+          ),
+          decoration: BoxDecoration(
+            color: const Color(0xFF3751A1),
+            borderRadius: BorderRadius.circular(12),
+          ),
+          child: stage == 1
+              ? Form(
+                  key: form,
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Text('Student ID', style: TextStyle(fontSize: 11)),
+                      const SizedBox(height: 5),
+                      input('Student ID', student, small: true),
+                      const SizedBox(height: 22),
+                      const Text(
+                        'Verification Code',
+                        style: TextStyle(fontSize: 11),
+                      ),
+                      const SizedBox(height: 7),
+                      LayoutBuilder(
+                        builder: (_, c) {
+                          final sendButton = FilledButton(
+                            onPressed: () {
+                              if (validate('Student ID', student.text) !=
+                                  null) {
+                                notice(context, 'Enter your student ID first.');
+                                return;
+                              }
+                              setState(() => sent = true);
+                            },
+                            style: FilledButton.styleFrom(
+                              backgroundColor: orange,
+                              minimumSize: const Size(0, 33),
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 6,
+                              ),
+                              textStyle: const TextStyle(
+                                fontFamily: 'Roboto',
+                                fontSize: 10.5,
+                                fontWeight: FontWeight.w500,
+                              ),
+                            ),
+                            child: const Text(
+                              'Send Verification Code',
+                              textAlign: TextAlign.center,
+                            ),
+                          );
+                          return c.maxWidth < 230 ||
+                                  MediaQuery.textScalerOf(context).scale(12) >
+                                      14
+                              ? Column(
+                                  crossAxisAlignment:
+                                      CrossAxisAlignment.stretch,
+                                  children: [
+                                    input(
+                                      'Verification Code',
+                                      code,
+                                      small: true,
+                                    ),
+                                    const SizedBox(height: 6),
+                                    sendButton,
+                                  ],
+                                )
+                              : Row(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Expanded(
+                                      flex: 43,
+                                      child: input(
+                                        'Verification Code',
+                                        code,
+                                        small: true,
+                                      ),
+                                    ),
+                                    const SizedBox(width: 3),
+                                    Expanded(flex: 57, child: sendButton),
+                                  ],
+                                );
+                        },
+                      ),
+                      const SizedBox(height: 20),
+                      const SizedBox(height: 43),
+                      Center(
+                        child: action(
+                          'Verify',
+                          () {
+                            if (!sent) {
+                              notice(
+                                context,
+                                'Request a verification code first.',
+                              );
+                              return;
+                            }
+                            if (form.currentState!.validate()) {
+                              setState(() {
+                                activeRecord = !student.text.trim().endsWith(
+                                  '0000',
+                                );
+                                stage = 2;
+                              });
+                            }
+                          },
+                          width: 98,
+                          height: 33,
+                        ),
+                      ),
+                    ],
+                  ),
+                )
+              : Column(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    Icon(
+                      stage == 2
+                          ? Icons.check_circle_outline
+                          : Icons.error_outline,
+                      size: stage == 2
+                          ? 78
+                          : activeRecord
+                          ? 92
+                          : 82,
+                      color: stage == 2
+                          ? const Color(0xFF12E000)
+                          : activeRecord
+                          ? const Color(0xFFFF0000)
+                          : const Color(0xFFA3AFDC),
+                    ),
+                    SizedBox(height: stage == 2 ? 26 : 16),
+                    Text(
+                      stage == 2
+                          ? 'Your student account has been\nsuccessfully linked.'
+                          : activeRecord
+                          ? 'Active Record Found'
+                          : 'No Record Found',
+                      textAlign: TextAlign.center,
+                      style: TextStyle(
+                        fontFamily: 'Roboto',
+                        fontSize: stage == 2
+                            ? 15
+                            : activeRecord
+                            ? 24
+                            : 32,
+                        fontWeight: FontWeight.w700,
+                        height: 1.35,
+                        letterSpacing: -.8,
+                      ),
+                    ),
+                    if (stage == 3 && !activeRecord)
+                      const Text(
+                        'Proceed to the CVU Office for more concerns',
+                        textAlign: TextAlign.center,
+                        style: TextStyle(fontFamily: 'Roboto', fontSize: 11),
+                      ),
+                    SizedBox(height: stage == 2 ? 50 : 34),
+                    action(
+                      stage == 2
+                          ? 'Next'
+                          : activeRecord
+                          ? 'Go to Dashboard'
+                          : 'Back to Homepage',
+                      () {
+                        if (stage == 2) {
+                          setState(() => stage = 3);
+                        } else if (!activeRecord) {
+                          setState(() {
+                            stage = 0;
+                            sent = false;
+                            code.clear();
+                          });
+                        } else {
+                          Navigator.of(context).pushReplacement(
+                            MaterialPageRoute<void>(
+                              builder: (_) =>
+                                  Portal(studentId: student.text.trim()),
+                            ),
+                          );
+                        }
+                      },
+                      width: stage == 3 && activeRecord ? 194 : 132,
+                      height: 32,
+                    ),
+                  ],
+                ),
+        ),
+        if (stage == 1)
+          TextButton(
+            onPressed: () => setState(() => stage = 0),
+            child: const Text(
+              'Back to login',
+              style: TextStyle(color: Colors.white, fontSize: 11),
+            ),
+          ),
+      ],
+    ),
+  );
+}
+
+class _AuthWave extends CustomPainter {
+  const _AuthWave();
+  @override
+  void paint(Canvas canvas, Size size) {
+    canvas.scale(size.width / 412, size.height / 917);
+    final path = Path()
+      ..moveTo(0, 114)
+      ..cubicTo(116, 132, 250, 191, 200, 335)
+      ..cubicTo(159, 438, 78, 555, 94, 685)
+      ..cubicTo(100, 799, 217, 823, 412, 799)
+      ..lineTo(412, 917)
+      ..lineTo(0, 917)
+      ..close();
+    canvas.drawPath(path, Paint()..color = const Color(0xFF173287));
+  }
+
+  @override
+  bool shouldRepaint(covariant _AuthWave oldDelegate) => false;
+}
