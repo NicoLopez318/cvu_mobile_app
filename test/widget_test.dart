@@ -17,7 +17,7 @@ final mockClient = MockClient((request) async {
   }
   if (url.contains('/mobile/cvu/login') ||
       url.contains('/mobile/cvu/register')) {
-    return http.Response('{"signed_in":true,"csrf":"test-csrf-token"}', 200,
+    return http.Response('{"signed_in":true,"email_verified":true,"csrf":"test-csrf-token"}', 200,
         headers: {'set-cookie': 'session=test;'});
   }
   if (url.contains('/mobile/cvu/confirm')) {
@@ -32,7 +32,7 @@ final mockClient = MockClient((request) async {
   }
   if (url.contains('/mobile/cvu/profile')) {
     return http.Response(
-        '{"name":"Test Student","email":"student@example.com","student_id":"2023-2636","course":"BS Information Technology","year_level":"3rd Year","organization":null,"xp":0,"updated_at":"2026-08-20T00:00:00Z","two_factor":false}',
+        '{"name":"Test Student","email":"student@example.com","student_id":"2023-2636","course":"BS Information Technology","year_level":"3rd Year","organization":null,"xp":0,"updated_at":"2026-08-20T00:00:00Z","two_factor":false,"email_verified":true}',
         200,
         headers: {'set-cookie': 'session=test;'});
   }

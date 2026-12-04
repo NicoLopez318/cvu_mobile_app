@@ -42,15 +42,14 @@ class _AppWrapperState extends State<_AppWrapper> {
       await state.load();
     }
     if (!mounted) return;
-    if (_isSignedIn && mounted) {
-      Navigator.of(context).pushReplacement(
-        MaterialPageRoute<void>(builder: (_) => Portal(studentId: state.profile?.studentId ?? '', state: state)),
-      );
-    }
+    setState(() {});
   }
 
   @override
   Widget build(BuildContext context) {
+    if (_isSignedIn) {
+      return Portal(studentId: state.profile?.studentId ?? '', state: state);
+    }
     return AuthPage(state: state);
   }
 }

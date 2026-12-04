@@ -20,6 +20,7 @@ class _AuthPageState extends State<AuthPage> {
       confirm = TextEditingController(),
       student = TextEditingController(),
       code = TextEditingController();
+  late final AppState _state;
   bool signup = false,
       hidden = true,
       remember = false,
@@ -28,6 +29,11 @@ class _AuthPageState extends State<AuthPage> {
   int stage = 0;
   bool busy = false;
   String? _error;
+  @override
+  void initState() {
+    super.initState();
+    _state = widget.state ?? AppState();
+  }
   @override
   void dispose() {
     for (final c in [email, username, password, confirm, student, code]) {
@@ -176,15 +182,40 @@ class _AuthPageState extends State<AuthPage> {
 
       if (result.signedIn || result.challengeRequired) {
         if (result.challengeRequired) {
-          setState(() => _error = 'A verification challenge was sent to your email. Please check your inbox.');
+          await _verifyChallenge();
         } else {
-          setState(() {
-            stage = 1;
-            sent = false;
-            code.clear();
-          });
+          await _state.load();
+          if (!mounted) return;
+          if (result.emailVerified) {
+            _openApp();
+          } else {
+            Navigator.of(context).pushReplacement(
+              MaterialPageRoute<void>(builder: (_) => EmailVerifyScreen(state: _state)),
+            );
+          }
         }
         return;
+      }
+
+      if (result.status == AuthStatus.failure) {
+        final loginResult = await api.login(
+          login: email.text.trim(),
+          password: password.text,
+        );
+        if (!mounted) return;
+        setState(() => busy = false);
+        if (loginResult.signedIn || loginResult.challengeRequired) {
+          if (loginResult.challengeRequired) {
+            await _verifyChallenge();
+          } else if (loginResult.emailVerified) {
+            _openApp();
+          } else {
+            Navigator.of(context).pushReplacement(
+              MaterialPageRoute<void>(builder: (_) => EmailVerifyScreen(state: _state)),
+            );
+          }
+          return;
+        }
       }
 
       setState(() {
@@ -203,15 +234,21 @@ class _AuthPageState extends State<AuthPage> {
 
     if (result.challengeRequired) {
       setState(() => busy = false);
-      setState(() => _error = 'A verification challenge was sent to your email. Please check your inbox.');
+      await _verifyChallenge();
       return;
     }
 
     if (result.signedIn) {
       if (!mounted) return;
-      await widget.state?.load();
+      await _state.load();
       if (!mounted) return;
-      _openApp();
+      if (result.emailVerified) {
+        _openApp();
+      } else {
+        Navigator.of(context).pushReplacement(
+          MaterialPageRoute<void>(builder: (_) => EmailVerifyScreen(state: _state)),
+        );
+      }
       return;
     }
 
@@ -222,12 +259,110 @@ class _AuthPageState extends State<AuthPage> {
   }
 
   void _openApp() {
-    final s = widget.state ?? AppState();
+    final s = _state;
     Navigator.of(context).pushReplacement(
       MaterialPageRoute<void>(
         builder: (_) => Portal(studentId: s.profile?.studentId ?? '', state: s),
       ),
     );
+  }
+
+  Future<void> _verifyChallenge() async {
+    final code = TextEditingController();
+    final form = GlobalKey<FormState>();
+    String? dialogError;
+    bool sending = false;
+
+    await showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (dialogContext, setDialogState) => AlertDialog(
+          title: const Text('Two-factor authentication'),
+          content: Form(
+            key: form,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const Text(
+                  'Enter the 6-digit sign-in code sent to your email.',
+                ),
+                const SizedBox(height: 16),
+                TextFormField(
+                  controller: code,
+                  autofocus: true,
+                  keyboardType: TextInputType.number,
+                  maxLength: 6,
+                  decoration: const InputDecoration(labelText: 'Code'),
+                  validator: (value) {
+                    if ((value ?? '').trim().length != 6) {
+                      return 'Enter the 6-digit code';
+                    }
+                    return null;
+                  },
+                ),
+                if (dialogError != null)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 8),
+                    child: Text(
+                      dialogError!,
+                      style: const TextStyle(color: Color(0xFFFF6A6A)),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: sending ? null : () => Navigator.pop(dialogContext),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: sending
+                  ? null
+                  : () async {
+                      if (!form.currentState!.validate()) return;
+                      setDialogState(() {
+                        sending = true;
+                        dialogError = null;
+                      });
+                      final result = await api.challenge(code.text.trim());
+                      if (!dialogContext.mounted) return;
+                      if (result.signedIn) {
+                        Navigator.pop(dialogContext);
+                        setState(() => busy = false);
+                        await _state.load();
+                        if (!mounted) return;
+                        if (result.emailVerified) {
+                          _openApp();
+                        } else {
+                          Navigator.of(context).pushReplacement(
+                            MaterialPageRoute<void>(builder: (_) => EmailVerifyScreen(state: _state)),
+                          );
+                        }
+                      } else {
+                        setDialogState(() {
+                          sending = false;
+                          dialogError =
+                              result.error ?? 'Incorrect or expired code.';
+                        });
+                      }
+                    },
+              child: sending
+                  ? const SizedBox(
+                      width: 18,
+                      height: 18,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : const Text('Verify'),
+            ),
+          ],
+        ),
+      ),
+    );
+
+    await Future<void>.delayed(const Duration(milliseconds: 300));
+    code.dispose();
   }
 
   Future<void> _forgotPassword() async {
@@ -750,7 +885,7 @@ class _AuthPageState extends State<AuthPage> {
                           Navigator.of(context).pushReplacement(
                             MaterialPageRoute<void>(
                               builder: (_) =>
-                                  Portal(studentId: student.text.trim(), state: widget.state ?? AppState()),
+                                  Portal(studentId: student.text.trim(), state: _state),
                             ),
                           );
                         }
@@ -792,4 +927,166 @@ class _AuthWave extends CustomPainter {
 
   @override
   bool shouldRepaint(covariant _AuthWave oldDelegate) => false;
+}
+
+class EmailVerifyScreen extends StatefulWidget {
+  const EmailVerifyScreen({super.key, required this.state});
+  final AppState state;
+  @override
+  State<EmailVerifyScreen> createState() => _EmailVerifyScreenState();
+}
+
+class _EmailVerifyScreenState extends State<EmailVerifyScreen> {
+  bool busy = false;
+  String? _message;
+  String? _error;
+
+  Future<void> _resend() async {
+    setState(() {
+      busy = true;
+      _error = null;
+    });
+    final result = await api.resendVerification();
+    if (!mounted) return;
+    setState(() => busy = false);
+    if (result.ok) {
+      setState(() => _message = 'Verification email sent. Please check your inbox.');
+    } else {
+      setState(() => _error = result.error ?? 'Unable to resend verification email.');
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => Theme(
+    data: cvuTheme.copyWith(
+      textTheme: cvuTheme.textTheme.apply(fontFamily: 'Roboto'),
+    ),
+    child: Scaffold(
+      backgroundColor: const Color(0xFF223E94),
+      body: SafeArea(
+        child: LayoutBuilder(
+          builder: (context, constraints) => SingleChildScrollView(
+            child: ConstrainedBox(
+              constraints: BoxConstraints(minHeight: constraints.maxHeight),
+              child: Center(
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 412),
+                  child: Padding(
+                    padding: const EdgeInsets.all(32),
+                    child: Column(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        const Icon(
+                          Icons.mark_email_unread_outlined,
+                          size: 80,
+                          color: Colors.white,
+                        ),
+                        const SizedBox(height: 24),
+                        const Text(
+                          'Verify your email',
+                          style: TextStyle(
+                            fontFamily: 'Roboto',
+                            fontSize: 24,
+                            fontWeight: FontWeight.w700,
+                            color: Colors.white,
+                          ),
+                        ),
+                        const SizedBox(height: 12),
+                        const Text(
+                          'A verification link has been sent to your email address. '
+                          'Please open the link to activate your account, then return here to sign in.',
+                          textAlign: TextAlign.center,
+                          style: TextStyle(
+                            fontFamily: 'Roboto',
+                            fontSize: 14,
+                            color: Color(0xFFB8C5E6),
+                            height: 1.5,
+                          ),
+                        ),
+                        const SizedBox(height: 24),
+                        if (_message != null)
+                          Padding(
+                            padding: const EdgeInsets.only(bottom: 16),
+                            child: Container(
+                              padding: const EdgeInsets.all(12),
+                              decoration: BoxDecoration(
+                                color: const Color(0xFF1300FF).withValues(alpha: .15),
+                                borderRadius: BorderRadius.circular(8),
+                                border: Border.all(color: const Color(0xFF1300FF).withValues(alpha: .4)),
+                              ),
+                              child: Text(
+                                _message!,
+                                style: const TextStyle(
+                                  fontFamily: 'Roboto',
+                                  fontSize: 13,
+                                  color: Color(0xFF8A9BFF),
+                                ),
+                                textAlign: TextAlign.center,
+                              ),
+                            ),
+                          ),
+                        if (_error != null)
+                          Padding(
+                            padding: const EdgeInsets.only(bottom: 16),
+                            child: Text(
+                              _error!,
+                              style: const TextStyle(
+                                fontFamily: 'Roboto',
+                                fontSize: 12,
+                                color: Color(0xFFFF6A6A),
+                              ),
+                              textAlign: TextAlign.center,
+                            ),
+                          ),
+                        action('Resend Verification Email', _resend, busy: busy),
+                        const SizedBox(height: 12),
+                        const Text(
+                          'Or',
+                          style: TextStyle(fontSize: 14, color: Colors.white),
+                        ),
+                        const SizedBox(height: 12),
+                        action('Back to Login', () {
+                          Navigator.of(context).pushReplacement(
+                            MaterialPageRoute<void>(
+                              builder: (_) => AuthPage(state: widget.state),
+                            ),
+                          );
+                        }),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    ),
+  );
+
+  Widget action(String text, VoidCallback onTap, {bool busy = false}) => SizedBox(
+    width: double.infinity,
+    child: FilledButton(
+      onPressed: busy ? null : onTap,
+      style: FilledButton.styleFrom(
+        backgroundColor: orange,
+        foregroundColor: Colors.white,
+        minimumSize: const Size(0, 47),
+        padding: const EdgeInsets.symmetric(horizontal: 12),
+        textStyle: const TextStyle(
+          fontFamily: 'Roboto',
+          fontSize: 14,
+          fontWeight: FontWeight.w500,
+        ),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(7)),
+      ),
+      child: busy
+          ? const SizedBox(
+              width: 20,
+              height: 20,
+              child: CircularProgressIndicator(strokeWidth: 2),
+            )
+          : Text(text, textAlign: TextAlign.center),
+    ),
+  );
 }

@@ -6,6 +6,7 @@ class AppState extends ChangeNotifier {
   UserProfile? profile;
   RecordList? records;
   EventList? events;
+  MobileTuition? tuition;
   bool loaded = false;
   String? loadError;
 
@@ -20,7 +21,6 @@ class AppState extends ChangeNotifier {
       return;
     }
     profile = profileResult;
-
     final recordsResult = await api.records();
     if (recordsResult.ok) {
       records = recordsResult;
@@ -30,6 +30,8 @@ class AppState extends ChangeNotifier {
     if (eventsResult.ok) {
       events = eventsResult;
     }
+
+    tuition = await api.tuition();
 
     loaded = true;
     notifyListeners();

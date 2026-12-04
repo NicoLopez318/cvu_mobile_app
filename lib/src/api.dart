@@ -3,6 +3,10 @@ import 'dart:convert';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 
+/// Base URL of the iServe Laravel backend that exposes the mobile CVU API.
+///
+/// Override at build/run time with a Dart define, for example:
+///   flutter run --dart-define=API_BASE_URL=https://your-host.example
 const String apiBaseUrl = String.fromEnvironment(
   'API_BASE_URL',
   defaultValue: 'https://youthful-salmon-dinosaur-81.hostingersite.com',
@@ -38,6 +42,7 @@ class UserProfile {
     this.message,
     this.name,
     this.email,
+    this.phone,
     this.studentId,
     this.username,
     this.course,
@@ -57,6 +62,7 @@ class UserProfile {
   const UserProfile.success({
     required String name,
     required String email,
+    String? phone,
     String? studentId,
     String? username,
     String? course,
@@ -75,6 +81,7 @@ class UserProfile {
     ProfileStatus.success,
     name: name,
     email: email,
+    phone: phone,
     studentId: studentId,
     username: username,
     course: course,
@@ -98,6 +105,7 @@ class UserProfile {
   final String? message;
   final String? name;
   final String? email;
+  final String? phone;
   final String? studentId;
   final String? username;
   final String? course;
@@ -119,6 +127,7 @@ class UserProfile {
   factory UserProfile.fromJson(Map<String, dynamic> json) => UserProfile.success(
     name: json['name'] as String? ?? '',
     email: json['email'] as String? ?? '',
+    phone: json['phone'] as String?,
     studentId: json['student_id'] as String?,
     username: json['username'] as String?,
     course: json['course'] as String?,
@@ -300,6 +309,16 @@ class MobileEvent {
   final String status;
 }
 
+class MobileTuition {
+  const MobileTuition({required this.academicYear, required this.semester});
+  final String academicYear;
+  final String semester;
+  factory MobileTuition.fromJson(Map<String, dynamic> json) => MobileTuition(
+    academicYear: json['academic_year'] as String? ?? '',
+    semester: json['semester'] as String? ?? '',
+  );
+}
+
 class EventList {
   const EventList._(this.status, {this.message, this.events});
 
@@ -331,15 +350,19 @@ class ApiClient {
     _client = client;
   }
 
+  /// Loads the CSRF token and session cookie if they are not present yet.
+  /// Always refreshes to avoid CSRF token mismatch after session regeneration.
   Future<void> _primeCsrf() async {
-    if (_csrf != null && _cookies.isNotEmpty) return;
     final response = await _client
         .get(
           Uri.parse('$apiBaseUrl/mobile/cvu/session'),
-          headers: {'Accept': 'application/json'},
+          headers: _headers(),
         )
         .timeout(_timeout);
-    _storeCookies(response);
+    // Only store cookies if not already authenticated (before login)
+    if (_cookies.isEmpty) {
+      _storeCookies(response);
+    }
     final body = _decode(response);
     final csrf = body?['csrf'];
     if (csrf is String && csrf.isNotEmpty) _csrf = csrf;
@@ -546,6 +569,62 @@ class ApiClient {
     }
   }
 
+  Future<UserProfile> updateProfile({
+    required String name,
+    required String email,
+    String? phone,
+    String? course,
+    String? yearLevel,
+  }) async {
+    try {
+      await _primeCsrf();
+      final response = await _client
+          .post(
+            Uri.parse('$apiBaseUrl/mobile/cvu/profile'),
+            headers: _jsonHeaders(),
+            body: jsonEncode(<String, dynamic>{
+              'name': name,
+              'email': email,
+              'phone': phone,
+              'course': course,
+              'year_level': yearLevel,
+            }),
+          )
+          .timeout(_timeout);
+      _storeCookies(response);
+      final body = _decode(response);
+      if (response.statusCode >= 200 && response.statusCode < 300 && body != null) {
+        return UserProfile.fromJson(body);
+      }
+      final message = body?['message'] ?? 'Unable to update profile.';
+
+      return UserProfile.failure(message);
+    } catch (error) {
+      return UserProfile.failure(_networkMessage(error) ?? 'Network error.');
+    }
+  }
+
+  Future<String?> updateAvatar(String filePath) async {
+    try {
+      await _primeCsrf();
+      final request = http.MultipartRequest(
+        'POST',
+        Uri.parse('$apiBaseUrl/mobile/cvu/profile/avatar'),
+      );
+      request.headers.addAll(_headers());
+      request.files.add(await http.MultipartFile.fromPath('avatar', filePath));
+      final streamed = await request.send().timeout(_timeout);
+      final response = await http.Response.fromStream(streamed);
+      _storeCookies(response);
+      final body = _decode(response);
+      if (response.statusCode >= 200 && response.statusCode < 300 && body != null) {
+        return body['avatar'] as String?;
+      }
+      return null;
+    } catch (error) {
+      return null;
+    }
+  }
   Future<RecordList> records() async {
     try {
       await _primeCsrf();
@@ -598,6 +677,26 @@ class ApiClient {
     }
   }
 
+  Future<MobileTuition?> tuition() async {
+    try {
+      await _primeCsrf();
+      final response = await _client
+          .get(
+            Uri.parse('$apiBaseUrl/mobile/cvu/tuition'),
+            headers: _headers(),
+          )
+          .timeout(_timeout);
+      _storeCookies(response);
+      final body = _decode(response);
+      if (response.statusCode >= 200 && response.statusCode < 300 && body != null) {
+        return MobileTuition.fromJson(body);
+      }
+      return null;
+    } catch (error) {
+      return null;
+    }
+  }
+
   Future<AuthResult> confirmStudent({required String studentId}) async {
     try {
       await _primeCsrf();
@@ -617,6 +716,47 @@ class ApiClient {
     }
   }
 
+  /// Completes the two-factor challenge after a successful password step.
+  Future<AuthResult> challenge(String code) async {
+    try {
+      await _primeCsrf();
+      final response = await _client
+          .post(
+            Uri.parse('$apiBaseUrl/mobile/cvu/challenge'),
+            headers: _jsonHeaders(),
+            body: jsonEncode(<String, dynamic>{
+              'code': code,
+            }),
+          )
+          .timeout(_timeout);
+      _storeCookies(response);
+      return _interpret(response);
+    } catch (error) {
+      return AuthResult.failure(_networkMessage(error) ?? 'Network error.');
+    }
+  }
+
+  /// Resends the email verification link.
+  Future<AuthResult> resendVerification() async {
+    try {
+      await _primeCsrf();
+      final response = await _client
+          .post(
+            Uri.parse('$apiBaseUrl/mobile/cvu/resend-verification'),
+            headers: _headers(),
+          )
+          .timeout(_timeout);
+      _storeCookies(response);
+      if (response.statusCode >= 200 && response.statusCode < 300) {
+        return const AuthResult.ok();
+      }
+      final body = _decode(response);
+      return AuthResult.failure(body?['message'] ?? 'Unable to resend verification email.');
+    } catch (error) {
+      return AuthResult.failure(_networkMessage(error) ?? 'Network error.');
+    }
+  }
+
   Future<void> logout() async {
     try {
       await _client.post(
@@ -627,6 +767,271 @@ class ApiClient {
       // Ignore network failures: the local session is cleared regardless.
     }
     await clearSession();
+  }
+
+  Future<OrganizationList> organizations() async {
+    try {
+      await _primeCsrf();
+      final response = await _client
+          .get(
+            Uri.parse('$apiBaseUrl/mobile/cvu/organizations'),
+            headers: _headers(),
+          )
+          .timeout(_timeout);
+      _storeCookies(response);
+      final body = _decode(response);
+      if (response.statusCode >= 200 && response.statusCode < 300 && body != null) {
+        final orgs = (body['organizations'] as List<dynamic>?)
+            ?.map((o) => MobileOrganization.fromJson(o as Map<String, dynamic>))
+            .toList() ?? <MobileOrganization>[];
+        return OrganizationList.success(orgs);
+      }
+      final message = body?['message'] ?? 'Unable to load organizations.';
+      return OrganizationList.failure(message);
+    } catch (error) {
+      return OrganizationList.failure(_networkMessage(error) ?? 'Network error.');
+    }
+  }
+
+  Future<LeaderboardList> leaderboard() async {
+    try {
+      await _primeCsrf();
+      final response = await _client
+          .get(
+            Uri.parse('$apiBaseUrl/mobile/cvu/leaderboard'),
+            headers: _headers(),
+          )
+          .timeout(_timeout);
+      _storeCookies(response);
+      final body = _decode(response);
+      if (response.statusCode >= 200 && response.statusCode < 300 && body != null) {
+        final leaders = (body['leaders'] as List<dynamic>?)
+            ?.map((l) => MobileLeaderboardEntry.fromJson(l as Map<String, dynamic>))
+            .toList() ?? <MobileLeaderboardEntry>[];
+        return LeaderboardList.success(leaders);
+      }
+      final message = body?['message'] ?? 'Unable to load leaderboard.';
+      return LeaderboardList.failure(message);
+    } catch (error) {
+      return LeaderboardList.failure(_networkMessage(error) ?? 'Network error.');
+    }
+  }
+
+  Future<PostList> posts() async {
+    try {
+      await _primeCsrf();
+      final response = await _client
+          .get(
+            Uri.parse('$apiBaseUrl/mobile/cvu/posts'),
+            headers: _headers(),
+          )
+          .timeout(_timeout);
+      _storeCookies(response);
+      final body = _decode(response);
+      if (response.statusCode >= 200 && response.statusCode < 300 && body != null) {
+        final posts = (body['posts'] as List<dynamic>?)
+            ?.map((p) => MobilePost.fromJson(p as Map<String, dynamic>))
+            .toList() ?? <MobilePost>[];
+        return PostList.success(posts);
+      }
+      final message = body?['message'] ?? 'Unable to load posts.';
+      return PostList.failure(message);
+    } catch (error) {
+      return PostList.failure(_networkMessage(error) ?? 'Network error.');
+    }
+  }
+
+  Future<MobilePost?> createPost(String bodyText) async {
+    try {
+      await _primeCsrf();
+      final response = await _client
+          .post(
+            Uri.parse('$apiBaseUrl/mobile/cvu/posts'),
+            headers: _jsonHeaders(),
+            body: jsonEncode(<String, dynamic>{'body': bodyText}),
+          )
+          .timeout(_timeout);
+      _storeCookies(response);
+      final body = _decode(response);
+      if (response.statusCode >= 200 && response.statusCode < 300 && body != null) {
+        return MobilePost.fromJson(body);
+      }
+      return null;
+    } catch (error) {
+      return null;
+    }
+  }
+
+  Future<MemberList> members() async {
+    try {
+      await _primeCsrf();
+      final response = await _client
+          .get(
+            Uri.parse('$apiBaseUrl/mobile/cvu/members'),
+            headers: _headers(),
+          )
+          .timeout(_timeout);
+      _storeCookies(response);
+      final body = _decode(response);
+      if (response.statusCode >= 200 && response.statusCode < 300 && body != null) {
+        final members = (body['members'] as List<dynamic>?)
+            ?.map((m) => MobileMember.fromJson(m as Map<String, dynamic>))
+            .toList() ?? <MobileMember>[];
+        return MemberList.success(members);
+      }
+      final message = body?['message'] ?? 'Unable to load members.';
+      return MemberList.failure(message);
+    } catch (error) {
+      return MemberList.failure(_networkMessage(error) ?? 'Network error.');
+    }
+  }
+
+  Future<ProposalList> proposals() async {
+    try {
+      await _primeCsrf();
+      final response = await _client
+          .get(
+            Uri.parse('$apiBaseUrl/mobile/cvu/proposals'),
+            headers: _headers(),
+          )
+          .timeout(_timeout);
+      _storeCookies(response);
+      final body = _decode(response);
+      if (response.statusCode >= 200 && response.statusCode < 300 && body != null) {
+        final proposals = (body['proposals'] as List<dynamic>?)
+            ?.map((p) => MobileProposal.fromJson(p as Map<String, dynamic>))
+            .toList() ?? <MobileProposal>[];
+        return ProposalList.success(proposals);
+      }
+      final message = body?['message'] ?? 'Unable to load proposals.';
+      return ProposalList.failure(message);
+    } catch (error) {
+      return ProposalList.failure(_networkMessage(error) ?? 'Network error.');
+    }
+  }
+
+  Future<AnnouncementList> announcements() async {
+    try {
+      await _primeCsrf();
+      final response = await _client
+          .get(
+            Uri.parse('$apiBaseUrl/mobile/cvu/announcements'),
+            headers: _headers(),
+          )
+          .timeout(_timeout);
+      _storeCookies(response);
+      final body = _decode(response);
+      if (response.statusCode >= 200 && response.statusCode < 300 && body != null) {
+        final announcements = (body['announcements'] as List<dynamic>?)
+            ?.map((a) => MobileAnnouncement.fromJson(a as Map<String, dynamic>))
+            .toList() ?? <MobileAnnouncement>[];
+        return AnnouncementList.success(announcements);
+      }
+      final message = body?['message'] ?? 'Unable to load announcements.';
+      return AnnouncementList.failure(message);
+    } catch (error) {
+      return AnnouncementList.failure(_networkMessage(error) ?? 'Network error.');
+    }
+  }
+
+  Future<AchievementList> achievements() async {
+    try {
+      await _primeCsrf();
+      final response = await _client
+          .get(
+            Uri.parse('$apiBaseUrl/mobile/cvu/achievements'),
+            headers: _headers(),
+          )
+          .timeout(_timeout);
+      _storeCookies(response);
+      final body = _decode(response);
+      if (response.statusCode >= 200 && response.statusCode < 300 && body != null) {
+        final achievements = (body['achievements'] as List<dynamic>?)
+            ?.map((a) => MobileAchievement.fromJson(a as Map<String, dynamic>))
+            .toList() ?? <MobileAchievement>[];
+        return AchievementList.success(achievements);
+      }
+      final message = body?['message'] ?? 'Unable to load achievements.';
+      return AchievementList.failure(message);
+    } catch (error) {
+      return AchievementList.failure(_networkMessage(error) ?? 'Network error.');
+    }
+  }
+
+  /// Submits time-in/time-out attendance evidence to POST /mobile/cvu/clock.
+  Future<ClockResult> clock({
+    required String type, // 'time_in' or 'time_out'
+    String? evidencePath,
+  }) async {
+    try {
+      await _primeCsrf();
+      final request = http.MultipartRequest(
+        'POST',
+        Uri.parse('$apiBaseUrl/mobile/cvu/clock'),
+      );
+      request.headers.addAll(_headers());
+      request.fields['type'] = type;
+      if (evidencePath != null && evidencePath.isNotEmpty) {
+        request.files.add(await http.MultipartFile.fromPath('evidence', evidencePath));
+      }
+      final streamed = await request.send().timeout(_timeout);
+      final response = await http.Response.fromStream(streamed);
+      _storeCookies(response);
+      if (response.statusCode >= 200 && response.statusCode < 300) {
+        return const ClockResult.success();
+      }
+      final body = _decode(response);
+      return ClockResult.failure(body?['message'] ?? 'Clock failed.');
+    } catch (error) {
+      return ClockResult.failure(_networkMessage(error) ?? 'Network error.');
+    }
+  }
+
+  /// Submits a duty journal entry to POST /mobile/cvu/journal.
+  Future<JournalResult> journal({
+    required int assignmentId,
+    required String module,
+    required String answer,
+  }) async {
+    try {
+      await _primeCsrf();
+      final response = await _client
+          .post(
+            Uri.parse('$apiBaseUrl/mobile/cvu/journal'),
+            headers: _jsonHeaders(),
+            body: jsonEncode(<String, dynamic>{
+              'assignment_id': assignmentId,
+              'module': module,
+              'answer': answer,
+            }),
+          )
+          .timeout(_timeout);
+      _storeCookies(response);
+      if (response.statusCode >= 200 && response.statusCode < 300) {
+        return const JournalResult.success();
+      }
+      final body = _decode(response);
+      return JournalResult.failure(body?['message'] ?? 'Journal submit failed.');
+    } catch (error) {
+      return JournalResult.failure(_networkMessage(error) ?? 'Network error.');
+    }
+  }
+
+  /// Revises an attendance record via POST /mobile/cvu/attendance/{id}/revise.
+  Future<bool> reviseAttendance(int attendanceId) async {
+    try {
+      await _primeCsrf();
+      final response = await _client
+          .post(
+            Uri.parse('$apiBaseUrl/mobile/cvu/attendance/$attendanceId/revise'),
+            headers: _jsonHeaders(),
+          )
+          .timeout(_timeout);
+      _storeCookies(response);
+      return response.statusCode >= 200 && response.statusCode < 300;
+    } catch (_) {
+      return false;
+    }
   }
 
   AuthResult _interpret(http.Response response) {
@@ -673,5 +1078,324 @@ class ApiClient {
     return null;
   }
 }
+
+/// Organization returned by GET /mobile/cvu/organizations.
+class MobileOrganization {
+  const MobileOrganization({
+    required this.id,
+    required this.name,
+    required this.description,
+    required this.memberCount,
+  });
+  factory MobileOrganization.fromJson(Map<String, dynamic> json) =>
+      MobileOrganization(
+        id: int.tryParse(json['id']?.toString() ?? '0') ?? 0,
+        name: json['name'] as String? ?? '',
+        description: json['description'] as String? ?? '',
+        memberCount: int.tryParse(json['member_count']?.toString() ?? '0') ?? 0,
+      );
+  final int id;
+  final String name;
+  final String description;
+  final int memberCount;
+}
+
+class OrganizationList {
+  const OrganizationList._(this.status, {this.message, this.organizations});
+  const OrganizationList.success(List<MobileOrganization>? organizations)
+      : this._(OrganizationListStatus.success, organizations: organizations);
+  const OrganizationList.failure(String message)
+      : this._(OrganizationListStatus.failure, message: message);
+  final OrganizationListStatus status;
+  final String? message;
+  final List<MobileOrganization>? organizations;
+  bool get ok => status == OrganizationListStatus.success;
+  String? get error => status == OrganizationListStatus.failure ? message : null;
+}
+
+enum OrganizationListStatus { success, failure }
+
+/// Leaderboard entry returned by GET /mobile/cvu/leaderboard.
+class MobileLeaderboardEntry {
+  const MobileLeaderboardEntry({
+    required this.rank,
+    required this.name,
+    required this.xp,
+    required this.organization,
+    required this.yearLevel,
+  });
+  factory MobileLeaderboardEntry.fromJson(Map<String, dynamic> json) =>
+      MobileLeaderboardEntry(
+        rank: int.tryParse(json['rank']?.toString() ?? '0') ?? 0,
+        name: json['name'] as String? ?? '',
+        xp: int.tryParse(json['xp']?.toString() ?? '0') ?? 0,
+        organization: json['organization'] as String? ?? '',
+        yearLevel: json['year_level'] as String? ?? '',
+      );
+  final int rank;
+  final String name;
+  final int xp;
+  final String organization;
+  final String? yearLevel;
+}
+
+class LeaderboardList {
+  const LeaderboardList._(this.status, {this.message, this.leaders});
+  const LeaderboardList.success(List<MobileLeaderboardEntry>? leaders)
+      : this._(LeaderboardListStatus.success, leaders: leaders);
+  const LeaderboardList.failure(String message)
+      : this._(LeaderboardListStatus.failure, message: message);
+  final LeaderboardListStatus status;
+  final String? message;
+  final List<MobileLeaderboardEntry>? leaders;
+  bool get ok => status == LeaderboardListStatus.success;
+  String? get error => status == LeaderboardListStatus.failure ? message : null;
+}
+
+enum LeaderboardListStatus { success, failure }
+
+/// Organization post returned by GET /mobile/cvu/posts.
+class MobilePost {
+  const MobilePost({
+    required this.id,
+    required this.author,
+    required this.text,
+    required this.image,
+    required this.kudos,
+    required this.commentCount,
+    required this.createdAt,
+    required this.comments,
+  });
+  factory MobilePost.fromJson(Map<String, dynamic> json) => MobilePost(
+        id: int.tryParse(json['id']?.toString() ?? '0') ?? 0,
+        author: json['author'] as String? ?? '',
+        text: json['text'] as String? ?? '',
+        image: json['image'] as String?,
+        kudos: int.tryParse(json['kudos']?.toString() ?? '0') ?? 0,
+        commentCount: int.tryParse(json['comment_count']?.toString() ?? '0') ?? 0,
+        createdAt: json['created_at'] as String?,
+        comments: (json['comments'] as List<dynamic>?)
+            ?.map((c) => c as String? ?? '')
+            .toList() ?? const [],
+      );
+  final int id;
+  final String author;
+  final String text;
+  final String? image;
+  final int kudos;
+  final int commentCount;
+  final String? createdAt;
+  final List<String> comments;
+}
+
+class PostList {
+  const PostList._(this.status, {this.message, this.posts});
+  const PostList.success(List<MobilePost>? posts)
+      : this._(PostListStatus.success, posts: posts);
+  const PostList.failure(String message) : this._(PostListStatus.failure, message: message);
+  final PostListStatus status;
+  final String? message;
+  final List<MobilePost>? posts;
+  bool get ok => status == PostListStatus.success;
+  String? get error => status == PostListStatus.failure ? message : null;
+}
+
+enum PostListStatus { success, failure }
+
+/// Organization member returned by GET /mobile/cvu/members.
+class MobileMember {
+  const MobileMember({
+    required this.name,
+    required this.role,
+    required this.moderator,
+  });
+  factory MobileMember.fromJson(Map<String, dynamic> json) => MobileMember(
+        name: json['name'] as String? ?? '',
+        role: json['role'] as String? ?? '',
+        moderator: json['moderator'] == true,
+      );
+  final String name;
+  final String role;
+  final bool moderator;
+}
+
+class MemberList {
+  const MemberList._(this.status, {this.message, this.members});
+  const MemberList.success(List<MobileMember>? members)
+      : this._(MemberListStatus.success, members: members);
+  const MemberList.failure(String message)
+      : this._(MemberListStatus.failure, message: message);
+  final MemberListStatus status;
+  final String? message;
+  final List<MobileMember>? members;
+  bool get ok => status == MemberListStatus.success;
+  String? get error => status == MemberListStatus.failure ? message : null;
+}
+
+enum MemberListStatus { success, failure }
+
+/// Proposal draft returned by GET /mobile/cvu/proposals.
+class MobileProposal {
+  const MobileProposal({
+    required this.id,
+    required this.title,
+    required this.description,
+    required this.venue,
+    required this.participants,
+    required this.date,
+    required this.status,
+    required this.submitter,
+    required this.createdAt,
+  });
+  factory MobileProposal.fromJson(Map<String, dynamic> json) => MobileProposal(
+        id: int.tryParse(json['id']?.toString() ?? '0') ?? 0,
+        title: json['title'] as String? ?? '',
+        description: json['description'] as String? ?? '',
+        venue: json['venue'] as String? ?? '',
+        participants: json['participants'] as String? ?? '',
+        date: json['date'] as String?,
+        status: json['status'] as String? ?? '',
+        submitter: json['submitter'] as String? ?? '',
+        createdAt: json['created_at'] as String?,
+      );
+  final int id;
+  final String title;
+  final String description;
+  final String venue;
+  final String participants;
+  final String? date;
+  final String status;
+  final String submitter;
+  final String? createdAt;
+}
+
+class ProposalList {
+  const ProposalList._(this.status, {this.message, this.proposals});
+  const ProposalList.success(List<MobileProposal>? proposals)
+      : this._(ProposalListStatus.success, proposals: proposals);
+  const ProposalList.failure(String message)
+      : this._(ProposalListStatus.failure, message: message);
+  final ProposalListStatus status;
+  final String? message;
+  final List<MobileProposal>? proposals;
+  bool get ok => status == ProposalListStatus.success;
+  String? get error => status == ProposalListStatus.failure ? message : null;
+}
+
+enum ProposalListStatus { success, failure }
+
+/// Announcement returned by GET /mobile/cvu/announcements.
+class MobileAnnouncement {
+  const MobileAnnouncement({
+    required this.id,
+    required this.title,
+    required this.body,
+    required this.unit,
+    required this.publishedAt,
+  });
+  factory MobileAnnouncement.fromJson(Map<String, dynamic> json) =>
+      MobileAnnouncement(
+        id: int.tryParse(json['id']?.toString() ?? '0') ?? 0,
+        title: json['title'] as String? ?? '',
+        body: json['body'] as String? ?? '',
+        unit: json['unit'] as String? ?? '',
+        publishedAt: json['published_at'] as String?,
+      );
+  final int id;
+  final String title;
+  final String body;
+  final String? unit;
+  final String? publishedAt;
+}
+
+class AnnouncementList {
+  const AnnouncementList._(this.status, {this.message, this.announcements});
+  const AnnouncementList.success(List<MobileAnnouncement>? announcements)
+      : this._(AnnouncementListStatus.success, announcements: announcements);
+  const AnnouncementList.failure(String message)
+      : this._(AnnouncementListStatus.failure, message: message);
+  final AnnouncementListStatus status;
+  final String? message;
+  final List<MobileAnnouncement>? announcements;
+  bool get ok => status == AnnouncementListStatus.success;
+  String? get error => status == AnnouncementListStatus.failure ? message : null;
+}
+
+enum AnnouncementListStatus { success, failure }
+
+/// Achievement returned by GET /mobile/cvu/achievements.
+class MobileAchievement {
+  const MobileAchievement({
+    required this.id,
+    required this.title,
+    required this.description,
+    required this.venue,
+    required this.award,
+    required this.date,
+    required this.status,
+    required this.approvedMinutes,
+    required this.requiredMinutes,
+  });
+  factory MobileAchievement.fromJson(Map<String, dynamic> json) =>
+      MobileAchievement(
+        id: int.tryParse(json['id']?.toString() ?? '0') ?? 0,
+        title: json['title'] as String? ?? '',
+        description: json['description'] as String? ?? '',
+        venue: json['venue'] as String? ?? '',
+        award: json['award'] as String? ?? '',
+        date: json['date'] as String?,
+        status: json['status'] as String? ?? '',
+        approvedMinutes: int.tryParse(json['approved_minutes']?.toString() ?? '0') ?? 0,
+        requiredMinutes: int.tryParse(json['required_minutes']?.toString() ?? '0') ?? 0,
+      );
+  final int id;
+  final String title;
+  final String description;
+  final String? venue;
+  final String award;
+  final String? date;
+  final String status;
+  final int approvedMinutes;
+  final int requiredMinutes;
+}
+
+class AchievementList {
+  const AchievementList._(this.status, {this.message, this.achievements});
+  const AchievementList.success(List<MobileAchievement>? achievements)
+      : this._(AchievementListStatus.success, achievements: achievements);
+  const AchievementList.failure(String message)
+      : this._(AchievementListStatus.failure, message: message);
+  final AchievementListStatus status;
+  final String? message;
+  final List<MobileAchievement>? achievements;
+  bool get ok => status == AchievementListStatus.success;
+  String? get error => status == AchievementListStatus.failure ? message : null;
+}
+
+enum AchievementListStatus { success, failure }
+
+class ClockResult {
+  const ClockResult._(this.status, {this.message});
+  const ClockResult.success() : this._(ClockResultStatus.success);
+  const ClockResult.failure(String message)
+      : this._(ClockResultStatus.failure, message: message);
+  final ClockResultStatus status;
+  final String? message;
+  bool get ok => status == ClockResultStatus.success;
+}
+
+enum ClockResultStatus { success, failure }
+
+class JournalResult {
+  const JournalResult._(this.status, {this.message});
+  const JournalResult.success() : this._(JournalResultStatus.success);
+  const JournalResult.failure(String message)
+      : this._(JournalResultStatus.failure, message: message);
+  final JournalResultStatus status;
+  final String? message;
+  bool get ok => status == JournalResultStatus.success;
+}
+
+enum JournalResultStatus { success, failure }
 
 final ApiClient api = ApiClient();
