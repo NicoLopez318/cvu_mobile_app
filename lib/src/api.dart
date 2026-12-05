@@ -960,8 +960,12 @@ class ApiClient {
 
   /// Submits time-in/time-out attendance evidence to POST /mobile/cvu/clock.
   Future<ClockResult> clock({
-    required String type, // 'time_in' or 'time_out'
-    String? evidencePath,
+    required String action, // 'in' or 'out'
+    String? photoPath,
+    double? lat,
+    double? lng,
+    double? accuracy,
+    int? assignmentId,
   }) async {
     try {
       await _primeCsrf();
@@ -970,9 +974,13 @@ class ApiClient {
         Uri.parse('$apiBaseUrl/mobile/cvu/clock'),
       );
       request.headers.addAll(_headers());
-      request.fields['type'] = type;
-      if (evidencePath != null && evidencePath.isNotEmpty) {
-        request.files.add(await http.MultipartFile.fromPath('evidence', evidencePath));
+      request.fields['action'] = action;
+      if (assignmentId != null) request.fields['assignment_id'] = assignmentId.toString();
+      if (lat != null) request.fields['latitude'] = lat.toString();
+      if (lng != null) request.fields['longitude'] = lng.toString();
+      if (accuracy != null) request.fields['location_accuracy'] = accuracy.toString();
+      if (photoPath != null && photoPath.isNotEmpty) {
+        request.files.add(await http.MultipartFile.fromPath('photo', photoPath));
       }
       final streamed = await request.send().timeout(_timeout);
       final response = await http.Response.fromStream(streamed);

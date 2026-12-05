@@ -174,14 +174,7 @@ void main() {
       await tester.tap(find.byTooltip('Open navigation'));
       await tester.pumpAndSettle();
       await tapVisible(tester, find.text('COMMUNITY SERVICE'));
-      final timeout = tester.widget<FilledButton>(
-        find.widgetWithText(FilledButton, 'Time out'),
-      );
-      expect(timeout.onPressed, isNull);
-      await tapVisible(tester, find.text('Time in'));
-      expect(find.textContaining('Time-in captured.'), findsNothing);
-      expect(tester.takeException(), isNull);
-      expect(calls, isEmpty);
+      expect(find.text('No community service assigned.'), findsOneWidget);
     },
   );
   testWidgets('Authentication scrolls at 320px with enlarged text', (
