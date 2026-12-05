@@ -100,67 +100,68 @@ class _PortalState extends State<Portal> {
 
   void go(int index) => setState(() => page = index);
 
-  void _openStudentManual() => showDialog<void>(
-    context: context,
-    builder: (_) => AlertDialog(
-      title: const Text('Student Manual'),
-      content: SizedBox(
-        width: 340,
-        height: 420,
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            const Text(
-              'University Student Manual',
-              style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
-            ),
-            const SizedBox(height: 10),
-            const Expanded(
-              child: Center(
-                child: Column(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  children: [
-                    Icon(Icons.description_outlined, size: 48, color: muted),
-                    SizedBox(height: 12),
-                    Text(
-                      'Student manual document preview not yet available.',
-                      textAlign: TextAlign.center,
-                      style: TextStyle(fontSize: 13, color: muted),
-                    ),
-                    SizedBox(height: 6),
-                    Text(
-                      'Download tracking and preview will be enabled when the official manual document is published.',
-                      textAlign: TextAlign.center,
-                      style: TextStyle(fontSize: 11, color: Color(0xFF8A92A6)),
-                    ),
-                  ],
+  Future<void> _openStudentManual() async {
+    final available = await api.manualAvailable();
+    if (!available && mounted) {
+      showDialog<void>(
+        context: context,
+        builder: (_) => AlertDialog(
+          title: const Text('Student Manual'),
+          content: SizedBox(
+            width: 340,
+            height: 420,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text(
+                  'University Student Manual',
+                  style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
                 ),
-              ),
+                const SizedBox(height: 10),
+                const Expanded(
+                  child: Center(
+                    child: Column(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        Icon(Icons.description_outlined, size: 48, color: muted),
+                        SizedBox(height: 12),
+                        Text(
+                          'Student manual document preview not yet available.',
+                          textAlign: TextAlign.center,
+                          style: TextStyle(fontSize: 13, color: muted),
+                        ),
+                        SizedBox(height: 6),
+                        Text(
+                          'Download tracking and preview will be enabled when the official manual document is published.',
+                          textAlign: TextAlign.center,
+                          style: TextStyle(fontSize: 11, color: Color(0xFF8A92A6)),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context),
+              child: const Text('Close'),
             ),
           ],
         ),
-      ),
-      actions: [
-        TextButton(
-          onPressed: () => Navigator.pop(context),
-          child: const Text('Close'),
-        ),
-        OutlinedButton(
-          onPressed: null,
-          style: OutlinedButton.styleFrom(
-            side: const BorderSide(color: Color(0xFF130A69)),
-            shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(9),
-            ),
-          ),
-          child: const Text(
-            'Download Manual',
-            style: TextStyle(color: Color(0xFF6C757D)),
-          ),
-        ),
-      ],
-    ),
-  );
+      );
+      return;
+    }
+    if (!mounted) return;
+    final result = await api.manualDownload();
+    if (!mounted) return;
+    if (result != null && result.startsWith('/')) {
+      notice(context, 'Student manual downloaded: $result');
+    } else {
+      notice(context, 'Unable to download the student manual: $result');
+    }
+  }
 
   void details(String title, Widget content) => showDialog<void>(
     context: context,

@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
@@ -1039,6 +1040,51 @@ class ApiClient {
       return response.statusCode >= 200 && response.statusCode < 300;
     } catch (_) {
       return false;
+    }
+  }
+
+  Future<bool> manualAvailable() async {
+    try {
+      await _primeCsrf();
+      final response = await _client
+          .get(
+            Uri.parse('$apiBaseUrl/mobile/cvu/manual'),
+            headers: _headers(),
+          )
+          .timeout(_timeout);
+      _storeCookies(response);
+      final body = _decode(response);
+      return response.statusCode >= 200 &&
+          response.statusCode < 300 &&
+          (body ?? {})['available'] == true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Downloads the official student manual when it has been published.
+  /// Returns the local file path on success, or an error message on failure.
+  Future<String?> manualDownload() async {
+    try {
+      await _primeCsrf();
+      final request = http.Request(
+        'GET',
+        Uri.parse('$apiBaseUrl/mobile/cvu/manual/download'),
+      );
+      request.headers.addAll(_headers());
+      final streamed = await request.send().timeout(_timeout);
+      final response = await http.Response.fromStream(streamed);
+      _storeCookies(response);
+      if (response.statusCode >= 200 && response.statusCode < 300) {
+        final directory = Directory.current;
+        final file = File('${directory.path}/UCU-Student-Manual.pdf');
+        await file.writeAsBytes(response.bodyBytes, flush: true);
+        return file.path;
+      }
+      final body = _decode(response);
+      return body?['message']?.toString() ?? 'Download failed (HTTP ${response.statusCode}).';
+    } catch (error) {
+      return error.toString();
     }
   }
 
