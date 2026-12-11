@@ -28,6 +28,7 @@ class _AppWrapper extends StatefulWidget {
 class _AppWrapperState extends State<_AppWrapper> {
   final state = AppState();
   bool _isSignedIn = false;
+  bool _restoring = true;
 
   @override
   void initState() {
@@ -36,17 +37,19 @@ class _AppWrapperState extends State<_AppWrapper> {
   }
 
   Future<void> _init() async {
-    await api.restoreSession();
-    _isSignedIn = api.hasSession;
-    if (_isSignedIn) {
-      await state.load();
-    }
+    final signedIn = await api.restoreSession();
     if (!mounted) return;
-    setState(() {});
+    setState(() {
+      _isSignedIn = signedIn;
+      _restoring = false;
+    });
   }
 
   @override
   Widget build(BuildContext context) {
+    if (_restoring) {
+      return const Scaffold(body: Center(child: CircularProgressIndicator()));
+    }
     if (_isSignedIn) {
       return Portal(studentId: state.profile?.studentId ?? '', state: state);
     }

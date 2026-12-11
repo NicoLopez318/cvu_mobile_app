@@ -131,7 +131,10 @@ class _AuthPageState extends State<AuthPage> {
     child: Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Text(label, style: const TextStyle(fontFamily: 'Roboto', fontSize: 16)),
+        Text.rich(TextSpan(children: [
+          TextSpan(text: label, style: const TextStyle(fontFamily: 'Roboto', fontSize: 16)),
+          TextSpan(text: ' *', style: const TextStyle(fontFamily: 'Roboto', fontSize: 16, color: Colors.red)),
+        ])),
         const SizedBox(height: 5),
         input(label, controller, secret: secret),
       ],
@@ -293,7 +296,7 @@ class _AuthPageState extends State<AuthPage> {
                   autofocus: true,
                   keyboardType: TextInputType.number,
                   maxLength: 6,
-                  decoration: const InputDecoration(labelText: 'Code'),
+                  decoration: const InputDecoration(labelText: 'Code *'),
                   validator: (value) {
                     if ((value ?? '').trim().length != 6) {
                       return 'Enter the 6-digit code';
@@ -391,7 +394,7 @@ class _AuthPageState extends State<AuthPage> {
                     controller: emailCtrl,
                     keyboardType: TextInputType.emailAddress,
                     autofocus: true,
-                    decoration: const InputDecoration(labelText: 'Email'),
+                    decoration: const InputDecoration(labelText: 'Email *'),
                     validator: (v) {
                       if (v == null || v.trim().isEmpty) return 'Email is required';
                       if (!RegExp(r'^[^\s@]+@[^\s@]+\.[^\s@]+$').hasMatch(v.trim())) return 'Enter a valid email';
@@ -711,14 +714,17 @@ class _AuthPageState extends State<AuthPage> {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      const Text('Student ID', style: TextStyle(fontSize: 11)),
+                      Text.rich(TextSpan(children: [
+                        TextSpan(text: 'Student ID', style: TextStyle(fontSize: 11)),
+                        TextSpan(text: ' *', style: TextStyle(fontSize: 11, color: Colors.red)),
+                      ])),
                       const SizedBox(height: 5),
                       input('Student ID', student, small: true),
                       const SizedBox(height: 22),
-                      const Text(
-                        'Verification Code',
-                        style: TextStyle(fontSize: 11),
-                      ),
+                      Text.rich(TextSpan(children: [
+                        TextSpan(text: 'Verification Code', style: TextStyle(fontSize: 11)),
+                        TextSpan(text: ' *', style: TextStyle(fontSize: 11, color: Colors.red)),
+                      ])),
                       const SizedBox(height: 7),
                       LayoutBuilder(
                         builder: (_, c) {
@@ -806,6 +812,7 @@ class _AuthPageState extends State<AuthPage> {
                                   activeRecord = true;
                                   stage = 2;
                                 });
+                                await _state.reload();
                               } else {
                                 setState(() {
                                   activeRecord = false;

@@ -9,6 +9,21 @@ const amber = Color(0xFFD58E20);
 const green = Color(0xFF0BC900);
 const muted = Color(0xFFB8BFCE);
 
+String initialsForName(String name) {
+  final parts = name
+      .trim()
+      .split(RegExp(r'\s+'))
+      .where((part) => part.isNotEmpty)
+      .toList();
+  if (parts.isEmpty) return '?';
+  final selected = parts.length == 1
+      ? [parts.first]
+      : [parts.first, parts.last];
+  return selected
+      .map((part) => String.fromCharCode(part.runes.first).toUpperCase())
+      .join();
+}
+
 final cvuTheme = ThemeData(
   brightness: Brightness.dark,
   useMaterial3: true,
@@ -71,17 +86,20 @@ class PortalCard extends StatelessWidget {
     this.padding = 20,
     this.bottomPadding,
     this.glow = false,
+    this.gradient,
     this.radius = 23,
   });
   final Widget child;
   final double padding, radius;
   final double? bottomPadding;
   final bool glow;
+  final Gradient? gradient;
   @override
   Widget build(BuildContext context) => Container(
     width: double.infinity,
     decoration: BoxDecoration(
       color: const Color(0xFF050D1D),
+      gradient: gradient,
       borderRadius: BorderRadius.circular(radius),
     ),
     foregroundDecoration: BoxDecoration(
@@ -162,6 +180,9 @@ class ProgressCard extends StatelessWidget {
   final String? footer;
   final bool compact;
   final Widget? controls;
+
+  double get progress => total > 0 ? (hours / total).clamp(0.0, 1.0) : 0;
+
   @override
   Widget build(BuildContext context) => PortalCard(
     padding: 0,
@@ -201,7 +222,7 @@ class ProgressCard extends StatelessWidget {
               Align(
                 alignment: Alignment.centerRight,
                 child: Text(
-                  '${(hours / total * 100).round()}% COMPLETE',
+                  '${(progress * 100).round()}% COMPLETE',
                   style: TextStyle(
                     fontSize: compact ? 9 : 12,
                     color: blue,
@@ -216,10 +237,7 @@ class ProgressCard extends StatelessWidget {
                     ? 6
                     : 16,
               ),
-              SegmentedProgress(
-                value: hours / total,
-                height: compact ? 12 : 18,
-              ),
+              SegmentedProgress(value: progress, height: compact ? 12 : 18),
               if (controls != null)
                 controls!
               else
@@ -231,7 +249,7 @@ class ProgressCard extends StatelessWidget {
         Padding(
           padding: const EdgeInsets.symmetric(vertical: 4),
           child: Text(
-            footer ?? '${total - hours} hours remaining',
+            footer ?? '${(total - hours).clamp(0, total)} hours remaining',
             textAlign: TextAlign.center,
             style: TextStyle(fontSize: 11, fontWeight: FontWeight.w500),
           ),

@@ -2,14 +2,19 @@ import 'dart:io';
 
 import 'dart:ui' as ui;
 
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
+
 import 'api.dart';
+import 'avatar_url.dart';
+import 'attendance_capture.dart';
 import 'auth.dart';
 import 'model.dart';
 import 'style.dart';
+import 'student_manual.dart';
 
 const pages = [
   'Dashboard',
@@ -36,18 +41,33 @@ class Portal extends StatefulWidget {
   State<Portal> createState() => _PortalState();
 }
 
-class _PortalState extends State<Portal> {
+class _PortalState extends State<Portal> with WidgetsBindingObserver {
   int page = 0;
   bool overall = false, cameraBusy = false;
-  String? profilePhoto;
+  bool locationBusy = false;
+  bool updatingPreferences = false;
+  bool profilePhotoBusy = false;
+  String? uploadedAvatar;
   String? inPhoto, outPhoto;
-  DateTime? timeIn, timeOut;
   bool journalSubmitted = false;
   String taskDraft = '', hoursDraft = '', reflectionDraft = '';
   int get approved => completedHours ~/ 60;
-  int get assigned => assignedHours > 0 ? assignedHours ~/ 60 : 20;
-  int get daily => approved;
-  int get dailyTarget => assigned > 0 ? assigned : 8;
+  int get assigned => assignedHours > 0 ? (assignedHours / 60).ceil() : 0;
+  int get daily {
+    final now = DateTime.now();
+    return (serviceRecord?.attendance
+                .where((entry) {
+                  final timeIn = entry.timeIn;
+                  return entry.status == 'approved' &&
+                      timeIn != null &&
+                      DateUtils.isSameDay(timeIn.toLocal(), now);
+                })
+                .fold(0, (total, entry) => total + entry.minutes) ??
+            0) ~/
+        60;
+  }
+
+  int get dailyTarget => 8;
 
   String get profileName => widget.state.profile?.name ?? 'Student';
   String get profileEmail => widget.state.profile?.email ?? '';
@@ -56,28 +76,59 @@ class _PortalState extends State<Portal> {
       widget.state.profile?.studentId ?? widget.studentId;
   String get profileCourse => widget.state.profile?.course ?? '';
   String get profileYearLevel => widget.state.profile?.yearLevel ?? '';
-  String get profileOrganization =>
-      widget.state.profile?.organization ?? '';
-  int get profileXP => widget.state.profile?.xp ?? 0;
-  String? get profileAvatar => widget.state.profile?.avatar;
-  String? get profileUpdatedAt => widget.state.profile?.updatedAt;
+  String? get profileAvatar => uploadedAvatar ?? widget.state.profile?.avatar;
   bool? get profileTwoFactor => widget.state.profile?.twoFactor;
 
   List<MobileRecord> get violationRecords =>
-      widget.state.records?.records ?? const [];
-  int get assignedHours => violationRecords.fold(0, (s, r) => s + r.requiredMinutes);
-  int get completedHours => violationRecords.fold(0, (s, r) => s + r.approvedMinutes);
-  int get remainingHours => ((assignedHours - completedHours) ~/ 60).clamp(0, assignedHours ~/ 60 + 1);
-  int get completionPercent => assignedHours > 0 ? (completedHours / assignedHours * 100).round() : 0;
-  int get activeViolationCount => violationRecords.length;
-  String get currentViolationNumber => violationRecords.isNotEmpty ? violationRecords.first.number : 'None';
+      List<MobileRecord>.of(widget.state.records?.records ?? const [])
+        ..sort((a, b) => a.id.compareTo(b.id));
+  List<MobileRecord> get activeViolations => violationRecords
+      .where((record) => record.status.toLowerCase() == 'active')
+      .toList();
+  MobileRecord? get serviceRecord => activeViolations.firstOrNull;
+  MobileRecord? get currentRecord =>
+      serviceRecord ?? violationRecords.lastOrNull;
+  MobileAttendance? get openAttendance => serviceRecord?.attendance
+      .where((entry) => entry.status == 'in_progress' && entry.timeOut == null)
+      .firstOrNull;
+  MobileAttendance? get currentAttendance {
+    final attendance = openAttendance;
+    if (attendance != null) return attendance;
+    final record = serviceRecord;
+    if (record == null) return null;
+    final now = DateTime.now();
+    return record.attendance.where((entry) {
+      final timeIn = entry.timeIn;
+      return timeIn != null && DateUtils.isSameDay(timeIn.toLocal(), now);
+    }).firstOrNull;
+  }
+
+  DateTime? get timeIn => currentAttendance?.timeIn?.toLocal();
+  DateTime? get timeOut => currentAttendance?.timeOut?.toLocal();
+  int get assignedHours =>
+      violationRecords.fold(0, (s, r) => s + r.requiredMinutes);
+  int get completedHours =>
+      violationRecords.fold(0, (s, r) => s + r.approvedMinutes);
+  int get remainingHours =>
+      ((assignedHours - completedHours).clamp(0, assignedHours) / 60).ceil();
+  int get completionPercent =>
+      assignedHours > 0 ? (completedHours / assignedHours * 100).round() : 0;
+  int get activeViolationCount => activeViolations.length;
+  String get currentViolationNumber => currentRecord?.number ?? 'None';
   bool get studentIdConfirmed =>
       widget.state.records?.studentIdConfirmed ?? false;
 
   List<MobileEvent> get eventList => widget.state.events?.events ?? const [];
   String get academicYear => widget.state.tuition?.academicYear ?? '';
   String get semester => widget.state.tuition?.semester ?? '';
-  int get completeDays => violationRecords.where((r) => r.status == 'completed').length;
+  int get completeDays => violationRecords
+      .expand((record) => record.attendance)
+      .where((entry) => entry.status == 'approved')
+      .map((entry) => entry.timeIn?.toLocal())
+      .whereType<DateTime>()
+      .map(DateUtils.dateOnly)
+      .toSet()
+      .length;
   MobileEvent? get nextEvent => eventList.isNotEmpty ? eventList.first : null;
   String get nextEventLabel {
     final e = nextEvent;
@@ -89,79 +140,50 @@ class _PortalState extends State<Portal> {
 
   /// Sequential violation processing: a later violation cannot be worked on while
   /// an earlier one is still active/incomplete.
-  String? get blockedByPriorViolation {
-    if (violationRecords.length < 2) return null;
-    final first = violationRecords.first;
-    if (first.status != 'completed') {
-      return first.number;
+  String? get blockedByPriorViolation => null;
+
+  bool _isLocked(MobileRecord record) =>
+      record.status.toLowerCase() == 'active' && serviceRecord?.id != record.id;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    widget.state.addListener(_onAppStateChanged);
+    if (api.hasSession) widget.state.load();
+  }
+
+  @override
+  void didUpdateWidget(covariant Portal oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.state != widget.state) {
+      oldWidget.state.removeListener(_onAppStateChanged);
+      widget.state.addListener(_onAppStateChanged);
     }
-    return null;
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed && api.hasSession) {
+      widget.state.reload();
+    }
+  }
+
+  void _onAppStateChanged() {
+    if (mounted) setState(() {});
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    widget.state.removeListener(_onAppStateChanged);
+    super.dispose();
   }
 
   void go(int index) => setState(() => page = index);
 
-  Future<void> _openStudentManual() async {
-    final available = await api.manualAvailable();
-    if (!available && mounted) {
-      showDialog<void>(
-        context: context,
-        builder: (_) => AlertDialog(
-          title: const Text('Student Manual'),
-          content: SizedBox(
-            width: 340,
-            height: 420,
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                const Text(
-                  'University Student Manual',
-                  style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
-                ),
-                const SizedBox(height: 10),
-                const Expanded(
-                  child: Center(
-                    child: Column(
-                      mainAxisAlignment: MainAxisAlignment.center,
-                      children: [
-                        Icon(Icons.description_outlined, size: 48, color: muted),
-                        SizedBox(height: 12),
-                        Text(
-                          'Student manual document preview not yet available.',
-                          textAlign: TextAlign.center,
-                          style: TextStyle(fontSize: 13, color: muted),
-                        ),
-                        SizedBox(height: 6),
-                        Text(
-                          'Download tracking and preview will be enabled when the official manual document is published.',
-                          textAlign: TextAlign.center,
-                          style: TextStyle(fontSize: 11, color: Color(0xFF8A92A6)),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-              ],
-            ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(context),
-              child: const Text('Close'),
-            ),
-          ],
-        ),
-      );
-      return;
-    }
-    if (!mounted) return;
-    final result = await api.manualDownload();
-    if (!mounted) return;
-    if (result != null && result.startsWith('/')) {
-      notice(context, 'Student manual downloaded: $result');
-    } else {
-      notice(context, 'Unable to download the student manual: $result');
-    }
-  }
+  void _openStudentManual() => Navigator.of(context)
+      .push(MaterialPageRoute<void>(builder: (_) => const StudentManualPage()));
 
   void details(String title, Widget content) => showDialog<void>(
     context: context,
@@ -181,78 +203,118 @@ class _PortalState extends State<Portal> {
   );
 
   Future<void> capture(bool entering) async {
-    if (cameraBusy) return;
-    if (kIsWeb || !Platform.isAndroid) {
+    final record = serviceRecord;
+    if (cameraBusy ||
+        locationBusy ||
+        record == null ||
+        widget.state.recordsError != null)
+      return;
+    if (!kIsWeb && !Platform.isAndroid) {
       notice(context, 'Live attendance capture is available on Android.');
       return;
     }
-    // Capture GPS location (required by backend for attendance validation).
-    Position? position;
-    try {
-      final serviceEnabled = await Geolocator.isLocationServiceEnabled();
-      if (!serviceEnabled) {
-        if (!mounted) return;
-        notice(
-          context,
-          'Location services are disabled. Enable location in device settings and try again.',
-        );
-        return;
-      }
-      var permission = await Geolocator.checkPermission();
-      if (permission == LocationPermission.denied) {
-        permission = await Geolocator.requestPermission();
-        if (permission == LocationPermission.denied) {
-          if (!mounted) return;
-          notice(
-            context,
-            'Location permission is required for attendance. Grant it in device settings and try again.',
-          );
-          return;
-        }
-      }
-      if (permission == LocationPermission.deniedForever) {
-        if (!mounted) return;
-        notice(
-          context,
-          'Location permission is permanently denied. Enable it in app settings to record attendance.',
-        );
-        return;
-      }
-      position = await Geolocator.getCurrentPosition(
-        desiredAccuracy: LocationAccuracy.high,
-        timeLimit: const Duration(seconds: 15),
-      );
-    } catch (e) {
-      if (!mounted) return;
-      notice(
-        context,
-        'Unable to get location. Enable location and try again.',
-      );
+    if (!studentIdConfirmed) {
+      await _confirmStudentIdDialog();
       return;
     }
     setState(() => cameraBusy = true);
     try {
-      final result = await const MethodChannel('cvu/device')
-          .invokeMapMethod<String, dynamic>('capturePhoto');
-      if (!mounted || result == null) return;
-      final photoPath = result['path'] as String;
-      setState(() {
-        if (entering) {
-          inPhoto = photoPath;
-          timeIn = DateTime.now();
-        } else {
-          outPhoto = photoPath;
-          timeOut = DateTime.now();
+      AttendancePhoto? photo;
+      // Open the browser picker directly from the button tap so browsers allow
+      // access to the camera or selected photo.
+      if (kIsWeb) {
+        photo = await captureAttendancePhoto(
+          label: 'iServe CVU · ${entering ? 'Time-in' : 'Time-out'}',
+        );
+        if (!mounted || photo == null) return;
+      }
+
+      // Capture GPS location (required by backend for attendance validation).
+      locationBusy = true;
+      late final Position location;
+      try {
+        final serviceEnabled = await Geolocator.isLocationServiceEnabled();
+        if (!serviceEnabled) {
+          if (!mounted) return;
+          notice(
+            context,
+            'Location services are disabled. Enable location in device settings and try again.',
+          );
+          return;
         }
-      });
+        var permission = await Geolocator.checkPermission();
+        if (permission == LocationPermission.denied) {
+          permission = await Geolocator.requestPermission();
+          if (permission == LocationPermission.denied) {
+            if (!mounted) return;
+            notice(
+              context,
+              'Location permission is required for attendance. Grant it in device settings and try again.',
+            );
+            return;
+          }
+        }
+        if (permission == LocationPermission.deniedForever) {
+          if (!mounted) return;
+          notice(
+            context,
+            'Location permission is permanently denied. Enable it in app settings to record attendance.',
+          );
+          return;
+        }
+        if (permission != LocationPermission.whileInUse &&
+            permission != LocationPermission.always) {
+          if (!mounted) return;
+          notice(context, 'Location permission is required for attendance.');
+          return;
+        }
+        location = await Geolocator.getCurrentPosition(
+          desiredAccuracy: LocationAccuracy.high,
+          timeLimit: const Duration(seconds: 15),
+        );
+      } catch (_) {
+        if (!mounted) return;
+        notice(
+          context,
+          'Unable to get location. Enable location and try again.',
+        );
+        return;
+      } finally {
+        locationBusy = false;
+      }
+      if (!mounted) return;
+      photo ??= await captureAttendancePhoto(
+        label: 'iServe CVU · ${entering ? 'Time-in' : 'Time-out'}',
+        latitude: location.latitude,
+        longitude: location.longitude,
+        accuracy: location.accuracy,
+      );
+      if (!mounted) return;
+      if (photo == null) {
+        notice(context, 'Unable to read the captured attendance photo.');
+        return;
+      }
+      photo = await watermarkAttendancePhoto(
+        photo: photo,
+        label: 'iServe CVU · ${entering ? 'TIME IN' : 'TIME OUT'}',
+        userName: widget.state.profile?.name ?? 'Student',
+        studentId: widget.state.profile?.studentId ?? '',
+        latitude: location.latitude,
+        longitude: location.longitude,
+        accuracy: location.accuracy,
+      );
       // Submit attendance evidence to backend.
       final clockResult = await api.clock(
         action: entering ? 'in' : 'out',
-        photoPath: photoPath,
-        lat: position.latitude,
-        lng: position.longitude,
-        accuracy: position.accuracy,
+        assignmentId: record.id,
+        photoBytes: photo.bytes,
+        photoName: photo.name,
+        lat: location.latitude,
+        lng: location.longitude,
+        accuracy: location.accuracy,
       );
+      if (!mounted) return;
+      await widget.state.refreshRecords();
       if (!mounted) return;
       if (clockResult.ok) {
         notice(
@@ -261,32 +323,12 @@ class _PortalState extends State<Portal> {
               ? 'Time-in submitted to CVU.'
               : 'Time-out submitted to CVU. Approved hours remain unchanged.',
         );
-      } else if (clockResult.message?.contains('Confirm your Student ID') == true) {
-        await _confirmStudentIdDialog();
-        // Retry once after confirming student ID.
-        final retryResult = await api.clock(
-          action: entering ? 'in' : 'out',
-          photoPath: photoPath,
-          lat: position.latitude,
-          lng: position.longitude,
-          accuracy: position.accuracy,
+      } else if (clockResult.message?.contains('Confirm your Student ID') ==
+          true) {
+        notice(
+          context,
+          clockResult.message ?? 'Confirm your Student ID and try again.',
         );
-        if (!mounted) return;
-        if (retryResult.ok) {
-          notice(
-            context,
-            entering
-                ? 'Time-in submitted to CVU.'
-                : 'Time-out submitted to CVU. Approved hours remain unchanged.',
-          );
-        } else {
-          notice(
-            context,
-            entering
-                ? 'Time-in failed: ${retryResult.message}'
-                : 'Time-out failed: ${retryResult.message}',
-          );
-        }
       } else {
         notice(
           context,
@@ -304,48 +346,83 @@ class _PortalState extends State<Portal> {
           'Restart the Android app to load the camera integration.',
         );
       }
+    } catch (e) {
+      if (mounted) notice(context, 'Unable to capture attendance evidence.');
     } finally {
       if (mounted) setState(() => cameraBusy = false);
     }
   }
 
   Future<void> changePhoto() async {
-    if (kIsWeb || !Platform.isAndroid) {
-      notice(context, 'Profile photo selection is available on Android.');
-      return;
-    }
+    if (profilePhotoBusy) return;
+    setState(() => profilePhotoBusy = true);
     try {
-      final result = await const MethodChannel('cvu/device')
-          .invokeMapMethod<String, dynamic>('pickDocument');
-      if (!mounted || result == null) return;
-      if (!RegExp(
-        r'\.(jpg|jpeg|png)$',
-        caseSensitive: false,
-      ).hasMatch(result['name'] as String)) {
-        notice(context, 'Choose a JPG or PNG profile photo.');
+      final file = await FilePicker.pickFile(
+        type: FileType.custom,
+        allowedExtensions: ['jpg', 'jpeg', 'png', 'webp'],
+      );
+      if (!mounted || file == null) return;
+      const maxPhotoBytes = 2 * 1024 * 1024;
+
+      final bytes = await file.readAsBytes();
+      if (!mounted) return;
+      if (bytes.isEmpty || bytes.length > maxPhotoBytes) {
+        notice(context, 'Select a valid image no larger than 2 MB.');
         return;
       }
-      setState(() => profilePhoto = result['path'] as String);
-      final avatarUrl = await api.updateAvatar(result['path'] as String);
+
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (dialog) => AlertDialog(
+          title: const Text('Change profile photo?'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Text('Use this photo for your profile?'),
+              const SizedBox(height: 16),
+              ClipOval(
+                child: Image.memory(
+                  bytes,
+                  width: 144,
+                  height: 144,
+                  fit: BoxFit.cover,
+                ),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialog, false),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(dialog, true),
+              child: const Text('Change photo'),
+            ),
+          ],
+        ),
+      );
+      if (!mounted || confirmed != true) return;
+      final result = await api.updateAvatar(name: file.name, bytes: bytes);
       if (!mounted) return;
-      if (avatarUrl != null) {
-        final refreshed = await api.profile();
-        if (!mounted) return;
-        if (refreshed.ok) {
-          widget.state.profile = refreshed;
-        }
+      if (result.error != null || result.avatar == null) {
+        notice(context, result.error ?? 'Unable to upload photo.');
+        return;
+      }
+
+      setState(() => uploadedAvatar = result.avatar);
+      final refreshed = await api.profile();
+      if (!mounted) return;
+      if (refreshed.ok) {
+        widget.state.profile = refreshed;
+        setState(() => uploadedAvatar = null);
         widget.state.update();
-        setState(() {});
-        notice(context, 'Profile photo updated.');
-      } else {
-        notice(context, 'Unable to upload photo.');
       }
-    } on PlatformException catch (e) {
-      if (mounted) notice(context, e.message ?? 'Unable to select a photo.');
-    } on MissingPluginException {
-      if (mounted) {
-        notice(context, 'Restart the Android app to load photo selection.');
-      }
+      notice(context, 'Profile photo updated.');
+    } catch (_) {
+      if (mounted) notice(context, 'Unable to select or upload the photo.');
+    } finally {
+      if (mounted) setState(() => profilePhotoBusy = false);
     }
   }
 
@@ -353,50 +430,61 @@ class _PortalState extends State<Portal> {
   /// attendance can be recorded.
   Future<void> _confirmStudentIdDialog() async {
     final controller = TextEditingController();
+    var confirming = false;
     await showDialog<void>(
       context: context,
       barrierDismissible: false,
-      builder: (dialog) => AlertDialog(
-        title: const Text('Confirm Student ID'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            const Text(
-              'Your Student ID must be confirmed before recording attendance.',
-              style: TextStyle(fontSize: 13),
-            ),
-            const SizedBox(height: 16),
-            TextField(
-              controller: controller,
-              key: const ValueKey('student-id-field'),
-              decoration: const InputDecoration(
-                labelText: 'Student ID',
-                border: OutlineInputBorder(),
+      builder: (dialog) => StatefulBuilder(
+        builder: (dialog, refreshDialog) => AlertDialog(
+          title: const Text('Confirm Student ID'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Text(
+                'Your Student ID must be confirmed before recording attendance.',
+                style: TextStyle(fontSize: 13),
               ),
-              maxLength: 40,
+              const SizedBox(height: 16),
+              TextField(
+                controller: controller,
+                key: const ValueKey('student-id-field'),
+                onChanged: (_) => refreshDialog(() {}),
+                decoration: const InputDecoration(
+                  labelText: 'Student ID *',
+                  border: OutlineInputBorder(),
+                ),
+                maxLength: 40,
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: confirming ? null : () => Navigator.pop(dialog),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: confirming || controller.text.trim().isEmpty
+                  ? null
+                  : () async {
+                      final id = controller.text.trim();
+                      refreshDialog(() => confirming = true);
+                      final result = await api.confirmStudent(studentId: id);
+                      if (!mounted || !dialog.mounted) return;
+                      if (result.ok) {
+                        Navigator.pop(dialog);
+                        await widget.state.reload();
+                        if (!mounted) return;
+                        setState(() {});
+                        notice(context, 'Student ID confirmed.');
+                      } else {
+                        refreshDialog(() => confirming = false);
+                        notice(context, 'Confirm failed: ${result.message}');
+                      }
+                    },
+              child: Text(confirming ? 'Confirming...' : 'Confirm'),
             ),
           ],
         ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(dialog),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: controller.text.isEmpty ? null : () async {
-              final id = controller.text.trim();
-              final result = await api.confirmStudent(studentId: id);
-              if (!mounted) return;
-              if (result.ok) {
-                Navigator.pop(dialog);
-                notice(context, 'Student ID confirmed.');
-              } else {
-                notice(context, 'Confirm failed: ${result.message}');
-              }
-            },
-            child: const Text('Confirm'),
-          ),
-        ],
       ),
     );
     controller.dispose();
@@ -471,8 +559,10 @@ class _PortalState extends State<Portal> {
             ListTile(
               contentPadding: EdgeInsets.zero,
               leading: const Icon(Icons.book, color: Colors.white, size: 31),
-              title: const Text('STUDENT MANUAL',
-                  style: TextStyle(fontSize: 13, fontWeight: FontWeight.w300)),
+              title: const Text(
+                'STUDENT MANUAL',
+                style: TextStyle(fontSize: 13, fontWeight: FontWeight.w300),
+              ),
               onTap: () {
                 Navigator.pop(context);
                 _openStudentManual();
@@ -483,9 +573,28 @@ class _PortalState extends State<Portal> {
               leading: const Icon(Icons.logout, color: Colors.red, size: 34),
               title: const Text('Log out', style: TextStyle(color: Colors.red)),
               onTap: () async {
+                final confirmed = await showDialog<bool>(
+                  context: context,
+                  builder: (dialog) => AlertDialog(
+                    title: const Text('Log out?'),
+                    content: const Text('Are you sure you want to log out?'),
+                    actions: [
+                      TextButton(
+                        onPressed: () => Navigator.pop(dialog, false),
+                        child: const Text('Cancel'),
+                      ),
+                      FilledButton(
+                        onPressed: () => Navigator.pop(dialog, true),
+                        child: const Text('Log out'),
+                      ),
+                    ],
+                  ),
+                );
+                if (!mounted || confirmed != true) return;
+                final navigator = Navigator.of(context);
                 await api.logout();
                 if (!mounted) return;
-                Navigator.of(context).pushAndRemoveUntil(
+                navigator.pushAndRemoveUntil(
                   MaterialPageRoute<void>(builder: (_) => const AuthPage()),
                   (_) => false,
                 );
@@ -564,24 +673,47 @@ class _PortalState extends State<Portal> {
       ],
     ),
   );
-  Widget avatar(double size) => Container(
-    width: size,
-    height: size,
-    decoration: BoxDecoration(
-      shape: BoxShape.circle,
-      border: Border.all(color: electric),
-      boxShadow: [
-        BoxShadow(color: electric.withValues(alpha: .4), blurRadius: 20),
-      ],
-    ),
-    child: ClipOval(
-      child: profilePhoto == null
-          ? (profileAvatar != null && profileAvatar!.isNotEmpty
-              ? Image.network(profileAvatar!, fit: BoxFit.cover)
-              : Image.asset('assets/ui/franco.png', fit: BoxFit.cover))
-          : Image.file(File(profilePhoto!), fit: BoxFit.cover),
-    ),
-  );
+  Widget avatar(double size) {
+    final remotePhoto = resolveAvatarUrl(profileAvatar, apiBaseUrl);
+    final fallback = Container(
+      color: const Color(0xFF1D1236),
+      alignment: Alignment.center,
+      child: Text(
+        initialsForName(profileName),
+        style: TextStyle(
+          color: Colors.white,
+          fontSize: size * .34,
+          fontWeight: FontWeight.w700,
+        ),
+      ),
+    );
+    final Widget photo;
+    if (remotePhoto != null && remotePhoto.isNotEmpty) {
+      photo = Image.network(
+        remotePhoto,
+        fit: BoxFit.cover,
+        frameBuilder: (context, child, frame, wasSynchronouslyLoaded) =>
+            wasSynchronouslyLoaded || frame != null ? child : fallback,
+        errorBuilder: (_, _, _) => fallback,
+      );
+    } else {
+      photo = fallback;
+    }
+
+    return Container(
+      width: size,
+      height: size,
+      decoration: BoxDecoration(
+        shape: BoxShape.circle,
+        border: Border.all(color: electric),
+        boxShadow: [
+          BoxShadow(color: electric.withValues(alpha: .4), blurRadius: 20),
+        ],
+      ),
+      child: ClipOval(child: photo),
+    );
+  }
+
   Widget circleProgress([double size = 62]) => SizedBox(
     width: size,
     height: size,
@@ -603,10 +735,10 @@ class _PortalState extends State<Portal> {
             strokeAlign: -1,
           ),
         ),
-          Text(
-            '$completionPercent%',
-            style: TextStyle(fontSize: size * .23, fontWeight: FontWeight.w600),
-          ),
+        Text(
+          '$completionPercent%',
+          style: TextStyle(fontSize: size * .23, fontWeight: FontWeight.w600),
+        ),
       ],
     ),
   );
@@ -724,15 +856,22 @@ class _PortalState extends State<Portal> {
                   child: const Text('VIEW PROFILE'),
                 ),
               ),
-                labelIcon(Icons.calendar_month, academicYear.isNotEmpty ? academicYear : '', size: 9),
-                labelIcon(Icons.menu_book, semester.isNotEmpty ? semester : '', size: 9),
+              labelIcon(
+                Icons.calendar_month,
+                academicYear.isNotEmpty ? academicYear : '',
+                size: 9,
+              ),
+              labelIcon(
+                Icons.menu_book,
+                semester.isNotEmpty ? semester : '',
+                size: 9,
+              ),
             ],
           ),
           gap(4),
         ],
       ),
     ),
-    gap(),
     pair(
       statCard(
         Row(
@@ -784,16 +923,16 @@ class _PortalState extends State<Portal> {
                   mainAxisSize: MainAxisSize.min,
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                       Text(
-                         activeViolationCount > 0
-                             ? '$activeViolationCount ACTIVE'
-                             : 'NO ACTIVE',
-                         style: TextStyle(
-                           color: amber,
-                           fontSize: 15,
-                           fontWeight: FontWeight.w600,
-                         ),
-                       ),
+                    Text(
+                      activeViolationCount > 0
+                          ? '$activeViolationCount ACTIVE'
+                          : 'NO ACTIVE',
+                      style: TextStyle(
+                        color: amber,
+                        fontSize: 15,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
                     SizedBox(height: 5),
                     Caption('Violation $currentViolationNumber', size: 9),
                   ],
@@ -817,21 +956,21 @@ class _PortalState extends State<Portal> {
                   mainAxisSize: MainAxisSize.min,
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                       Text(
-                        '$completionPercent%',
-                        style: TextStyle(
-                          color: blue,
-                          fontSize: 16,
-                          fontWeight: FontWeight.w600,
-                        ),
+                    Text(
+                      '$completionPercent%',
+                      style: TextStyle(
+                        color: blue,
+                        fontSize: 16,
+                        fontWeight: FontWeight.w600,
                       ),
+                    ),
                     SizedBox(height: 5),
                     Caption('Community\nService', size: 10),
                     SizedBox(height: 4),
                     Text.rich(
                       TextSpan(
                         children: [
-                           TextSpan(
+                          TextSpan(
                             text: '$completedHours',
                             style: TextStyle(
                               color: blue,
@@ -853,61 +992,56 @@ class _PortalState extends State<Portal> {
             ],
           ),
         ),
-       statCard(
-         Row(
-           children: [
-            Icon(Icons.check_circle_outline, color: green, size: 54),
-            SizedBox(width: 8),
-            Expanded(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                     Text(
-                    '$completeDays OF ${violationRecords.length}',
-                    style: TextStyle(
-                      color: green,
-                      fontSize: 15,
-                      fontWeight: FontWeight.w600,
+        statCard(
+          Row(
+            children: [
+              Icon(Icons.check_circle_outline, color: green, size: 54),
+              SizedBox(width: 8),
+              Expanded(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      '$completeDays OF ${violationRecords.length}',
+                      style: TextStyle(
+                        color: green,
+                        fontSize: 15,
+                        fontWeight: FontWeight.w600,
+                      ),
                     ),
-                  ),
-                 SizedBox(height: 8),
-                 Caption('Complete Days', size: 10),
-                ],
+                    SizedBox(height: 8),
+                    Caption('Complete Days', size: 10),
+                  ],
+                ),
               ),
-            ),
-          ],
+            ],
+          ),
         ),
       ),
-    ),
-    gap(12),
-    ProgressCard(
-      title: overall ? 'Overall' : 'Daily',
-      hours: overall ? approved : daily,
-      total: overall ? assigned : dailyTarget,
-      controls: Padding(
-        padding: const EdgeInsets.only(top: 6, bottom: 3),
-        child: Row(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            progressToggle(false),
-            const SizedBox(width: 35),
-            progressToggle(true),
-          ],
+      gap(12),
+      ProgressCard(
+        title: overall ? 'Overall' : 'Daily',
+        hours: overall ? approved : daily,
+        total: overall ? assigned : dailyTarget,
+        controls: Padding(
+          padding: const EdgeInsets.only(top: 6, bottom: 3),
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              progressToggle(false),
+              const SizedBox(width: 35),
+              progressToggle(true),
+            ],
+          ),
         ),
+        footer: overall
+            ? '$remainingHours hours remaining'
+            : '$remainingHours hours remaining                 Next: $nextEventLabel',
       ),
-      footer: overall
-           ? '$remainingHours hours remaining'
-           : '$remainingHours hours remaining                 Next: $nextEventLabel',
-    ),
-    gap(),
+      gap(),
     ] else ...[
-      const Center(
-        child: Caption(
-          'No community service assigned.',
-          size: 11,
-        ),
-      ),
+      const Center(child: Caption('No community service assigned.', size: 11)),
     ],
     gap(),
     PortalCard(
@@ -923,15 +1057,13 @@ class _PortalState extends State<Portal> {
             recordStep(
               Icons.speaker_notes_outlined,
               'Recorded Offense',
-              violationRecords.first.number.isNotEmpty
-                  ? violationRecords.first.number
-                   : '',
+              currentViolationNumber == 'None' ? '' : currentViolationNumber,
               () => go(1),
             ),
             recordStep(
               Icons.calendar_month_outlined,
               'Community Service',
-               '$remainingHours hours left · Next: $nextEventLabel',
+              '$remainingHours hours left · Next: $nextEventLabel',
               () => go(2),
             ),
           ] else ...[
@@ -947,97 +1079,56 @@ class _PortalState extends State<Portal> {
               ),
             ),
           ),
-         ],
+        ],
       ),
-      ),
-      gap(),
-      PortalCard(
-       padding: 22,
-       glow: true,
-       child: Column(
-         crossAxisAlignment: CrossAxisAlignment.start,
-         children: [
-           heading('EVENTS & ACTIVITIES'),
-           gap(12),
-           if (eventList.isNotEmpty) ...[
-             for (final event in eventList)
-               Padding(
-                 padding: const EdgeInsets.only(bottom: 12),
-                 child: Column(
-                   crossAxisAlignment: CrossAxisAlignment.start,
-                   children: [
-                     Text(
-                       event.title,
-                       style: const TextStyle(
-                         fontSize: 13,
-                         fontWeight: FontWeight.w600,
-                       ),
-                     ),
-                     if (event.startsAt != null)
-                       Caption(
-                         '${event.startsAt!.month}/${event.startsAt!.day}/${event.startsAt!.year} · ${event.venue}',
-                         size: 10,
-                       ),
-                     if (event.description.isNotEmpty)
-                       Caption(event.description, size: 10),
-                   ],
-                 ),
-               ),
-            ] else ...[
-              const Caption('No upcoming events.', size: 10),
-            ],
-          ],
-        ),
-      ),
-      // iServe APK advertisement banner — inactive until an authorized download link is provided.
-      PortalCard(
-        padding: 20,
-        glow: true,
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              children: [
-                const Icon(Icons.download, color: electric, size: 20),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Text(
-                    'iServe Mobile App Update',
-                    style: const TextStyle(
-                      fontSize: 13,
-                      fontWeight: FontWeight.w600,
-                    ),
+    ),
+    gap(),
+    // iServe APK advertisement banner — inactive until an authorized download link is provided.
+    PortalCard(
+      padding: 20,
+      glow: true,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              const Icon(Icons.download, color: electric, size: 20),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  'iServe Mobile App Update',
+                  style: const TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w600,
                   ),
                 ),
-              ],
-            ),
-            const SizedBox(height: 10),
-            const Text(
-              'A new version of the iServe mobile app is not yet available.',
-              style: TextStyle(fontSize: 12, color: muted),
-            ),
-            const SizedBox(height: 14),
-            OutlinedButton(
-              onPressed: null,
-              style: OutlinedButton.styleFrom(
-                side: const BorderSide(color: Color(0xFF130A69)),
-                minimumSize: const Size(0, 40),
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(9),
-                ),
               ),
-              child: const Text(
-                'Download APK',
-                style: TextStyle(
-                  fontSize: 12,
-                  color: Color(0xFF6C757D),
-                ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          const Text(
+            'A new version of the iServe mobile app is not yet available.',
+            style: TextStyle(fontSize: 12, color: muted),
+          ),
+          const SizedBox(height: 14),
+          OutlinedButton(
+            onPressed: null,
+            style: OutlinedButton.styleFrom(
+              side: const BorderSide(color: Color(0xFF130A69)),
+              minimumSize: const Size(0, 40),
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(9),
               ),
             ),
-          ],
-        ),
+            child: const Text(
+              'Download APK',
+              style: TextStyle(fontSize: 12, color: Color(0xFF6C757D)),
+            ),
+          ),
+        ],
       ),
-      ];
+    ),
+  ];
   Widget progressToggle(bool value) => InkWell(
     onTap: () => setState(() => overall = value),
     borderRadius: BorderRadius.circular(20),
@@ -1093,302 +1184,513 @@ class _PortalState extends State<Portal> {
     ),
   );
 
-  List<Widget> violations() => [
-    PortalCard(
-      padding: 5,
-      radius: 9,
-      glow: true,
-      child: Wrap(
-        spacing: 10,
-        runSpacing: 4,
-        children: [
-          labelIcon(Icons.school_outlined, profileName, size: 9, color: Colors.white),
-          labelIcon(
-            Icons.school_outlined,
-                profileCourse.isNotEmpty && profileYearLevel.isNotEmpty
-                    ? '$profileCourse · $profileYearLevel'
-                    : profileCourse.isNotEmpty
-                    ? profileCourse
-                    : profileYearLevel.isNotEmpty
-                    ? profileYearLevel
-                    : '',
-            size: 9,
-            color: Colors.white,
-          ),
-          labelIcon(
-            Icons.badge_outlined,
-            'Student ID: ${profileStudentId}',
-            size: 9,
-            color: Colors.white,
-          ),
-        ],
-      ),
-    ),
-    gap(),
-    if (violationRecords.isNotEmpty) ...[
+  List<Widget> violations() {
+    final records = violationRecords;
+    final current = currentRecord;
+    final recordsError = widget.state.recordsError ?? widget.state.loadError;
+
+    return [
       PortalCard(
-        padding: 22,
-        bottomPadding: 12,
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
+        padding: 5,
+        radius: 9,
+        glow: true,
+        child: Wrap(
+          spacing: 10,
+          runSpacing: 4,
           children: [
-            heading('CURRENT RECORD STATUS'),
-            gap(13),
-            Row(
-              children: [
-                const WarningMark(size: 70),
-                const SizedBox(width: 18),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      const Text(
-                        'Violation Record',
-                        style: TextStyle(
-                          color: amber,
-                          fontSize: 23,
-                          fontWeight: FontWeight.w600,
-                          letterSpacing: .3,
-                        ),
-                      ),
-                      gap(7),
-                      Wrap(
-                        spacing: 8,
-                        runSpacing: 6,
-                        children: [
-                          badge('MINOR OFFENSE', amber),
-                          badge('IN PROGRESS', blue),
-                        ],
-                      ),
-                    ],
-                  ),
-                ),
-              ],
+            labelIcon(
+              Icons.school_outlined,
+              profileName,
+              size: 9,
+              color: Colors.white,
             ),
-            gap(24),
-            if (blockedByPriorViolation != null)
-              PortalCard(
-                padding: 16,
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Row(
-                      children: [
-                        const Icon(Icons.warning_amber_rounded, color: amber, size: 20),
-                        const SizedBox(width: 8),
-                        Expanded(
-                          child: Text(
-                            'Violation ${blockedByPriorViolation} must be completed before the next violation can be processed.',
-                            style: const TextStyle(
-                              fontSize: 12,
-                              color: amber,
-                              fontWeight: FontWeight.w500,
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 6),
-                    const Caption(
-                      'Sequential processing is enforced: resolve the earlier violation first.',
-                      size: 10,
-                    ),
-                  ],
-                ),
-              ),
-            if (blockedByPriorViolation == null)
-              const Divider(color: Color(0xFF4D4E59), thickness: .7),
-            gap(2),
-            LayoutBuilder(
-              builder: (_, c) => c.maxWidth < 320 || expandedText
-                  ? Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        recordMeta(
-                          Icons.speaker_notes_outlined,
-                          'Record Number',
-                          violationRecords.first.number,
-                        ),
-                        gap(),
-                        recordMeta(
-                          Icons.calendar_month,
-                          'Date Recorded',
-                          violationRecords.first.attendance.isNotEmpty
-                              ? violationRecords.first.attendance.first.timeIn != null
-                                   ? '${violationRecords.first.attendance.first.timeIn!.month}/${violationRecords.first.attendance.first.timeIn!.day}/${violationRecords.first.attendance.first.timeIn!.year}'
-                                   : 'N/A'
-                               : 'N/A',
-                        ),
-                        gap(),
-                        recordMeta(
-                          Icons.schedule,
-                          'Last Updated',
-                           'N/A',
-                        ),
-                      ],
-                    )
-                  : Row(
-                      children: [
-                        Expanded(
-                          child: recordMeta(
-                            Icons.speaker_notes_outlined,
-                            'Record Number',
-                            violationRecords.first.number,
-                          ),
-                        ),
-                        Expanded(
-                          child: recordMeta(
-                            Icons.calendar_month,
-                            'Date Recorded',
-                             'N/A',
-                          ),
-                        ),
-                        Expanded(
-                          child: recordMeta(
-                            Icons.schedule,
-                            'Last Updated',
-                            'N/A',
-                          ),
-                        ),
-                      ],
-                    ),
+            labelIcon(
+              Icons.school_outlined,
+              profileCourse.isNotEmpty && profileYearLevel.isNotEmpty
+                  ? '$profileCourse · $profileYearLevel'
+                  : profileCourse.isNotEmpty
+                  ? profileCourse
+                  : profileYearLevel.isNotEmpty
+                  ? profileYearLevel
+                  : '',
+              size: 9,
+              color: Colors.white,
             ),
-            gap(12),
-            Center(
-              child: SizedBox(
-                width: 177,
-                child: FilledButton(
-                  onPressed: fullRecord,
-                  child: const Text('View Full Record'),
-                ),
-              ),
+            labelIcon(
+              Icons.badge_outlined,
+              'Student ID: ${profileStudentId}',
+              size: 9,
+              color: Colors.white,
             ),
           ],
         ),
       ),
       gap(),
-      PortalCard(
-        padding: 22,
-        bottomPadding: 12,
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            heading('REQUIREMENT PROGRESS'),
-            gap(32),
-            LayoutBuilder(
-              builder: (_, c) {
-                final info = Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    heading('Community Service'),
-                    gap(19),
-                    Wrap(
-                      spacing: 17,
-                      runSpacing: 8,
-                      children: [
-                         requirement('Assigned', '$assignedHours Hours', Colors.white),
-                         requirement('Completed', '$completedHours Hours', green),
-                         requirement('Remaining', '$remainingHours Hours', amber),
-                      ],
-                    ),
-                    gap(17),
-                      Align(
-                        alignment: Alignment.centerRight,
-                        child: Caption('Next Schedule\n$nextEventLabel', size: 10),
-                      ),
-                  ],
-                );
-                return c.maxWidth < 300 || expandedText
-                    ? Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [circleProgress(100), gap(18), info],
-                      )
-                    : Row(
-                        children: [
-                          circleProgress(100),
-                          const SizedBox(width: 14),
-                          Expanded(child: info),
-                        ],
-                      );
-              },
-            ),
-            gap(18),
-            Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                for (var i = 0; i < 5; i++)
+      if (current != null) ...[
+        PortalCard(
+          padding: 22,
+          bottomPadding: 12,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              heading(
+                serviceRecord == null
+                    ? 'LATEST RECORD STATUS'
+                    : 'CURRENT RECORD STATUS',
+              ),
+              gap(13),
+              Row(
+                children: [
+                  const WarningMark(size: 70),
+                  const SizedBox(width: 18),
                   Expanded(
                     child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        Row(
+                        const Text(
+                          'Violation Record',
+                          style: TextStyle(
+                            color: amber,
+                            fontSize: 23,
+                            fontWeight: FontWeight.w600,
+                            letterSpacing: .3,
+                          ),
+                        ),
+                        gap(7),
+                        Wrap(
+                          spacing: 8,
+                          runSpacing: 6,
                           children: [
-                            Expanded(
-                              child: Container(
-                                height: 2,
-                                color: i == 0 ? Colors.transparent : Colors.grey,
-                              ),
+                            badge(
+                              '${current.severity.isEmpty ? 'UNSPECIFIED' : current.severity.toUpperCase()} OFFENSE',
+                              amber,
                             ),
-                            Icon(
-                              i == 4 ? Icons.lock : Icons.check_circle,
-                              size: 13,
-                              color: i == 4 ? Colors.grey : green,
-                            ),
-                            Expanded(
-                              child: Container(
-                                height: 2,
-                                color: i == 4 ? Colors.transparent : Colors.grey,
-                              ),
+                            badge(
+                              current.status.replaceAll('_', ' ').toUpperCase(),
+                              blue,
                             ),
                           ],
-                        ),
-                        gap(6),
-                        Text(
-                          [
-                            'Recorded offense',
-                            'Deliberation',
-                            'Decision',
-                            'Community Service',
-                            'Verification',
-                          ][i],
-                          textAlign: TextAlign.center,
-                          style: const TextStyle(
-                            fontSize: 10,
-                            color: muted,
-                            fontWeight: FontWeight.w500,
-                          ),
                         ),
                       ],
                     ),
                   ),
-              ],
-            ),
-            gap(14),
-            Center(
-              child: SizedBox(
-                width: 177,
-                child: FilledButton(
-                  onPressed: () => go(2),
-                  child: const Text('View Service Details'),
+                ],
+              ),
+              gap(24),
+              if (blockedByPriorViolation != null)
+                PortalCard(
+                  padding: 16,
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          const Icon(
+                            Icons.warning_amber_rounded,
+                            color: amber,
+                            size: 20,
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              'Violation ${blockedByPriorViolation} must be completed before the next violation can be processed.',
+                              style: const TextStyle(
+                                fontSize: 12,
+                                color: amber,
+                                fontWeight: FontWeight.w500,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 6),
+                      const Caption(
+                        'Sequential processing is enforced: resolve the earlier violation first.',
+                        size: 10,
+                      ),
+                    ],
+                  ),
+                ),
+              if (blockedByPriorViolation == null)
+                const Divider(color: Color(0xFF4D4E59), thickness: .7),
+              gap(2),
+              LayoutBuilder(
+                builder: (_, c) => c.maxWidth < 320 || expandedText
+                    ? Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          recordMeta(
+                            Icons.speaker_notes_outlined,
+                            'Record Number',
+                            current.number,
+                          ),
+                          gap(),
+                          recordMeta(
+                            Icons.calendar_month,
+                            'Date Recorded',
+                            _dateLabel(current.createdAt),
+                          ),
+                          gap(),
+                          recordMeta(
+                            Icons.schedule,
+                            'Last Updated',
+                            _dateLabel(current.updatedAt),
+                          ),
+                        ],
+                      )
+                    : Row(
+                        children: [
+                          Expanded(
+                            child: recordMeta(
+                              Icons.speaker_notes_outlined,
+                              'Record Number',
+                              current.number,
+                            ),
+                          ),
+                          Expanded(
+                            child: recordMeta(
+                              Icons.calendar_month,
+                              'Date Recorded',
+                              _dateLabel(current.createdAt),
+                            ),
+                          ),
+                          Expanded(
+                            child: recordMeta(
+                              Icons.schedule,
+                              'Last Updated',
+                              _dateLabel(current.updatedAt),
+                            ),
+                          ),
+                        ],
+                      ),
+              ),
+              gap(12),
+              Center(
+                child: SizedBox(
+                  width: 177,
+                  child: FilledButton(
+                    onPressed: fullRecord,
+                    child: const Text('View Full Record'),
+                  ),
                 ),
               ),
+            ],
+          ),
+        ),
+        gap(),
+        PortalCard(
+          padding: 22,
+          bottomPadding: 12,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              heading('REQUIREMENT PROGRESS'),
+              gap(32),
+              LayoutBuilder(
+                builder: (_, c) {
+                  final info = Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      heading('Community Service'),
+                      gap(19),
+                      Wrap(
+                        spacing: 17,
+                        runSpacing: 8,
+                        children: [
+                          requirement(
+                            'Assigned',
+                            '$assignedHours Hours',
+                            Colors.white,
+                          ),
+                          requirement(
+                            'Completed',
+                            '$completedHours Hours',
+                            green,
+                          ),
+                          requirement(
+                            'Remaining',
+                            '$remainingHours Hours',
+                            amber,
+                          ),
+                        ],
+                      ),
+                      gap(17),
+                      Align(
+                        alignment: Alignment.centerRight,
+                        child: Caption(
+                          'Next Schedule\n$nextEventLabel',
+                          size: 10,
+                        ),
+                      ),
+                    ],
+                  );
+                  return c.maxWidth < 300 || expandedText
+                      ? Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [circleProgress(100), gap(18), info],
+                        )
+                      : Row(
+                          children: [
+                            circleProgress(100),
+                            const SizedBox(width: 14),
+                            Expanded(child: info),
+                          ],
+                        );
+                },
+              ),
+              gap(18),
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  for (var i = 0; i < 5; i++)
+                    Expanded(
+                      child: Column(
+                        children: [
+                          Row(
+                            children: [
+                              Expanded(
+                                child: Container(
+                                  height: 2,
+                                  color: i == 0
+                                      ? Colors.transparent
+                                      : Colors.grey,
+                                ),
+                              ),
+                              Icon(
+                                i == 4 ? Icons.lock : Icons.check_circle,
+                                size: 13,
+                                color: i == 4 ? Colors.grey : green,
+                              ),
+                              Expanded(
+                                child: Container(
+                                  height: 2,
+                                  color: i == 4
+                                      ? Colors.transparent
+                                      : Colors.grey,
+                                ),
+                              ),
+                            ],
+                          ),
+                          gap(6),
+                          Text(
+                            [
+                              'Recorded offense',
+                              'Deliberation',
+                              'Decision',
+                              'Community Service',
+                              'Verification',
+                            ][i],
+                            textAlign: TextAlign.center,
+                            style: const TextStyle(
+                              fontSize: 10,
+                              color: muted,
+                              fontWeight: FontWeight.w500,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                ],
+              ),
+              gap(14),
+              Center(
+                child: SizedBox(
+                  width: 177,
+                  child: FilledButton(
+                    onPressed: () => go(2),
+                    child: const Text('View Service Details'),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ],
+      if (recordsError != null)
+        PortalCard(
+          padding: 16,
+          child: Row(
+            children: [
+              Expanded(
+                child: Text(
+                  recordsError,
+                  style: const TextStyle(color: Colors.red, fontSize: 12),
+                ),
+              ),
+              TextButton(
+                onPressed: () async {
+                  if (widget.state.loadError != null) {
+                    await widget.state.reload();
+                  } else {
+                    await widget.state.refreshRecords();
+                  }
+                  if (mounted) setState(() {});
+                },
+                child: const Text('Retry'),
+              ),
+            ],
+          ),
+        ),
+      if (records.isNotEmpty && !studentIdConfirmed)
+        const PortalCard(
+          padding: 14,
+          child: Text(
+            'Your records are visible. Confirm your Student ID before recording community service attendance.',
+            style: TextStyle(color: amber, fontSize: 12),
+          ),
+        ),
+      if (!widget.state.recordsLoaded && recordsError == null)
+        const PortalCard(
+          padding: 18,
+          child: Center(child: CircularProgressIndicator()),
+        ),
+      if (widget.state.recordsLoaded && recordsError == null && records.isEmpty)
+        const PortalCard(
+          padding: 22,
+          glow: true,
+          child: Center(
+            child: Caption(
+              'No violation records are assigned to this account.',
+              size: 12,
+            ),
+          ),
+        ),
+      if (records.isNotEmpty) ...[
+        PortalCard(
+          padding: 18,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              heading('ALL VIOLATION RECORDS'),
+              gap(12),
+              for (var index = 0; index < records.length; index++) ...[
+                _violationRecordCard(records[index]),
+                if (index < records.length - 1) gap(10),
+              ],
+            ],
+          ),
+        ),
+      ],
+    ];
+  }
+
+  Widget _violationRecordCard(MobileRecord record) {
+    final locked = _isLocked(record);
+    final status = locked
+        ? 'LOCKED'
+        : record.status.trim().isEmpty
+        ? 'STATUS UNAVAILABLE'
+        : record.status.replaceAll('_', ' ').toUpperCase();
+    final statusColor = locked
+        ? amber
+        : switch (record.status.toLowerCase()) {
+            'completed' => green,
+            'active' => amber,
+            _ => blue,
+          };
+    final progress = record.requiredMinutes > 0
+        ? (record.approvedMinutes / record.requiredMinutes)
+              .clamp(0.0, 1.0)
+              .toDouble()
+        : null;
+
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: const Color(0xFF171A24),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: const Color(0xFF3C4050)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  record.number.trim().isEmpty
+                      ? 'Violation record'
+                      : record.number,
+                  style: const TextStyle(
+                    fontSize: 14,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+              badge(status, statusColor),
+            ],
+          ),
+          gap(6),
+          Text(
+            record.offense.trim().isEmpty
+                ? 'Offense details not provided'
+                : record.offense,
+            style: const TextStyle(fontSize: 12, color: Colors.white),
+          ),
+          gap(9),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              badge(
+                record.severity.trim().isEmpty
+                    ? 'SEVERITY NOT PROVIDED'
+                    : '${record.severity.toUpperCase()} OFFENSE',
+                amber,
+              ),
+              if (record.department.trim().isNotEmpty)
+                badge(record.department, blue),
+            ],
+          ),
+          gap(10),
+          Text(
+            'Recorded: ${_dateLabel(record.createdAt)}',
+            style: const TextStyle(fontSize: 11, color: muted),
+          ),
+          if (record.requiredMinutes > 0) ...[
+            gap(10),
+            LinearProgressIndicator(value: progress, color: green),
+            gap(5),
+            Text(
+              '${_minutesLabel(record.approvedMinutes)} approved of '
+              '${_minutesLabel(record.requiredMinutes)} assigned',
+              style: const TextStyle(fontSize: 11, color: muted),
             ),
           ],
-        ),
+          if (record.feedback.isNotEmpty) ...[
+            gap(10),
+            for (final feedback in record.feedback)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 4),
+                child: Text(
+                  feedback,
+                  style: const TextStyle(fontSize: 11, color: muted),
+                ),
+              ),
+          ],
+          Align(
+            alignment: Alignment.centerRight,
+            child: TextButton(
+              onPressed: () => fullRecord(record),
+              child: const Text('View details'),
+            ),
+          ),
+        ],
       ),
-    ] else ...[
-       const PortalCard(
-         padding: 22,
-         glow: true,
-         child: Center(
-           child: Caption(
-             'No community service assigned.',
-             size: 12,
-           ),
-         ),
-       ),
-       gap(),
-    ]];
-    Widget badge(String text, Color color) => Container(
+    );
+  }
+
+  String _minutesLabel(int minutes) {
+    final safeMinutes = minutes < 0 ? 0 : minutes;
+    final hours = safeMinutes ~/ 60;
+    final remainder = safeMinutes % 60;
+    if (hours == 0) return '$remainder min';
+    if (remainder == 0) return '$hours hr';
+    return '$hours hr $remainder min';
+  }
+
+  Widget badge(String text, Color color) => Container(
     padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 6),
     decoration: BoxDecoration(
       border: Border.all(color: color),
@@ -1417,206 +1719,303 @@ class _PortalState extends State<Portal> {
     ],
   );
 
-  void fullRecord() => details(
-    'Violation record',
-    Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        const Caption('Sample record · CV-2026-00021'),
-        row('Offense', 'Minor offense — sample conduct policy violation'),
-        row(
-          'Assigned requirements',
-          '20 hours community service\nDuty Journal\nCVU final verification',
-        ),
-        heading('STATUS HISTORY'),
-        row('August 20', 'Offense recorded'),
-        row('August 21', 'Deliberation completed'),
-          row(
-            violationRecords.isNotEmpty && violationRecords.first.attendance.isNotEmpty && violationRecords.first.attendance.first.timeIn != null
-                ? '${violationRecords.first.attendance.first.timeIn!.month}/${violationRecords.first.attendance.first.timeIn!.day}'
-                : 'N/A',
-            violationRecords.isNotEmpty ? '${violationRecords.first.approvedMinutes} approved hours · In progress' : 'Service assigned',
-          ),
-          row(
-            violationRecords.isNotEmpty && violationRecords.first.attendance.isNotEmpty && violationRecords.first.attendance.length > 1 && violationRecords.first.attendance[1].timeIn != null
-                ? '${violationRecords.first.attendance[1].timeIn!.month}/${violationRecords.first.attendance[1].timeIn!.day}'
-                : 'N/A',
-            violationRecords.isNotEmpty ? '${violationRecords.first.requiredMinutes} required hours · ${violationRecords.first.status}' : 'No records',
-          ),
-      ],
-    ),
-  );
+  void fullRecord([MobileRecord? selected]) {
+    final displayedRecords = selected == null
+        ? [
+            ...activeViolations,
+            ...violationRecords.where(
+              (record) => record.status.toLowerCase() != 'active',
+            ),
+          ]
+        : [selected];
 
-  List<Widget> service() => [
-    if (violationRecords.isEmpty)
-      PortalCard(
-        padding: 22,
-        glow: true,
-        child: Center(
-          child: Caption(
-            'No community service assigned.',
-            size: 12,
-          ),
-        ),
+    details(
+      'Violation record',
+      Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          if (displayedRecords.isEmpty)
+            const Caption('No violation records are available.')
+          else ...[
+            for (final record in displayedRecords) ...[
+              if (_isLocked(record))
+                Caption(
+                  '${record.number} is locked until ${serviceRecord?.number ?? 'the active violation'} is completed.',
+                )
+              else ...[
+                heading(record.number),
+                row('Offense', record.offense),
+                row('Severity', record.severity),
+                row('Status', record.status),
+                row('Recorded', _dateLabel(record.createdAt)),
+                row('Last updated', _dateLabel(record.updatedAt)),
+                row('Department', record.department),
+                row('Supervisor', record.supervisor),
+                row('Assigned service', '${record.requiredMinutes / 60} hours'),
+                row('Approved service', '${record.approvedMinutes / 60} hours'),
+                if (record.feedback.isNotEmpty) ...[
+                  gap(),
+                  heading('FEEDBACK'),
+                  for (final item in record.feedback) Caption(item),
+                ],
+                if (record != displayedRecords.last) const Divider(height: 28),
+              ],
+            ],
+          ],
+        ],
       ),
-    if (violationRecords.isNotEmpty) ...[
-      if (blockedByPriorViolation != null)
+    );
+  }
+
+  String _dateLabel(DateTime? value) => value == null
+      ? 'Not available'
+      : MaterialLocalizations.of(context).formatMediumDate(value.toLocal());
+
+  List<Widget> service() {
+    final record = serviceRecord;
+    final serviceError = widget.state.recordsError ?? widget.state.loadError;
+    return [
+      if (serviceError != null)
         PortalCard(
           padding: 16,
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-            Row(
+              Text(
+                serviceError,
+                style: const TextStyle(color: Colors.red, fontSize: 12),
+              ),
+              Align(
+                alignment: Alignment.centerRight,
+                child: TextButton(
+                  onPressed: () async {
+                    if (widget.state.loadError != null) {
+                      await widget.state.reload();
+                    } else {
+                      await widget.state.refreshRecords();
+                    }
+                    if (mounted) setState(() {});
+                  },
+                  child: const Text('Retry'),
+                ),
+              ),
+            ],
+          ),
+        ),
+      if (widget.state.recordsLoaded &&
+          serviceError == null &&
+          !studentIdConfirmed)
+        PortalCard(
+          padding: 18,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              heading('CONFIRM YOUR STUDENT ID'),
+              gap(8),
+              const Caption(
+                'Confirm your Student ID to load your assigned community service record and enable attendance.',
+                size: 11,
+              ),
+              gap(12),
+              SizedBox(
+                width: double.infinity,
+                child: FilledButton(
+                  onPressed: () => _confirmStudentIdDialog(),
+                  child: const Text('Confirm Student ID'),
+                ),
+              ),
+            ],
+          ),
+        ),
+      if (widget.state.recordsLoaded &&
+          serviceError == null &&
+          !studentIdConfirmed)
+        gap(),
+      if (record != null) ...[
+        if (blockedByPriorViolation != null)
+          PortalCard(
+            padding: 16,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                const Icon(Icons.warning_amber_rounded, color: amber, size: 20),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Text(
-                    'Violation ${blockedByPriorViolation} must be completed before community service can be recorded for the next violation.',
-                    style: const TextStyle(
-                      fontSize: 12,
+                Row(
+                  children: [
+                    const Icon(
+                      Icons.warning_amber_rounded,
                       color: amber,
-                      fontWeight: FontWeight.w500,
+                      size: 20,
                     ),
-                  ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        'Violation ${blockedByPriorViolation} must be completed before community service can be recorded for the next violation.',
+                        style: const TextStyle(
+                          fontSize: 12,
+                          color: amber,
+                          fontWeight: FontWeight.w500,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 6),
+                const Caption(
+                  'Time-in/time-out capture is disabled until the earlier violation is resolved.',
+                  size: 10,
                 ),
               ],
             ),
-            const SizedBox(height: 6),
-            const Caption(
-              'Time-in/time-out capture is disabled until the earlier violation is resolved.',
-              size: 10,
-            ),
-          ],
-        ),
-      ),
-    PortalCard(
-      padding: 22.5,
-      radius: 17,
-      child: Column(
-        children: [
-          Row(
-            children: [
-              Expanded(child: heading('Deployment')),
-              const Text(
-                'Monitored by:',
-                style: TextStyle(fontSize: 10, fontWeight: FontWeight.w700),
-              ),
-            ],
           ),
-          gap(12),
-          Row(
-            children: [
-              const Expanded(
-                flex: 6,
-                child: Text(
-                  'IT DEPARTMENT',
-                  style: TextStyle(fontSize: 19, fontWeight: FontWeight.w600),
-                ),
-              ),
-              const SizedBox(width: 10),
-              const Flexible(
-                flex: 5,
-                child: Text(
-                  'Juan Dela Cruz',
-                  textAlign: TextAlign.right,
-                  style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700),
-                ),
-              ),
-            ],
-          ),
-        ],
-      ),
-    ),
-    gap(22),
-    pair(attendanceCard(true), attendanceCard(false)),
-    gap(),
-    if (timeIn != null) ...[
-      PortalCard(
-        padding: 12,
-        child: Text(
-          timeOut == null
-              ? 'Time-in captured. Time-out is required to submit attendance.'
-              : 'Attendance pending CVU approval.',
-          style: const TextStyle(color: amber, fontSize: 11),
-        ),
-      ),
-      gap(),
-    ],
-    LayoutBuilder(
-      builder: (_, c) {
-         final dailyCard = ProgressCard(
-          title: 'Daily',
-          hours: daily,
-          total: dailyTarget,
-          compact: true,
-        );
-        final albumCard = PortalCard(
-          padding: 0,
+        PortalCard(
+          padding: 22.5,
           radius: 17,
-          glow: true,
           child: Column(
             children: [
-              const Padding(
-                padding: EdgeInsets.symmetric(vertical: 12),
-                child: Text(
-                  'Documentation',
-                  style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600),
-                ),
-              ),
-              const Padding(
-                padding: EdgeInsets.symmetric(vertical: 17),
-                child: Icon(
-                  Icons.medical_services_outlined,
-                  color: green,
-                  size: 38,
-                ),
-              ),
-              const Divider(height: 1, color: Color(0xFF555867)),
-              TextButton(
-                onPressed: album,
-                style: TextButton.styleFrom(minimumSize: const Size(44, 34)),
-                child: const Text(
-                  'View Album',
-                  style: TextStyle(
-                    fontSize: 9,
-                    color: blue,
-                    decoration: TextDecoration.underline,
-                    decorationColor: blue,
+              Row(
+                children: [
+                  Expanded(child: heading('Deployment')),
+                  const Text(
+                    'Monitored by:',
+                    style: TextStyle(fontSize: 10, fontWeight: FontWeight.w700),
                   ),
-                ),
+                ],
+              ),
+              gap(12),
+              Row(
+                children: [
+                  Expanded(
+                    flex: 6,
+                    child: Text(
+                      record.department.isEmpty
+                          ? 'Not assigned'
+                          : record.department,
+                      style: TextStyle(
+                        fontSize: 19,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Flexible(
+                    flex: 5,
+                    child: Text(
+                      record.supervisor.isEmpty
+                          ? 'Not assigned'
+                          : record.supervisor,
+                      textAlign: TextAlign.right,
+                      style: TextStyle(
+                        fontSize: 15,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ),
+                ],
               ),
             ],
           ),
-        );
-        return c.maxWidth < 330 || expandedText
-            ? Column(children: [dailyCard, gap(), albumCard])
-            : Row(
-                crossAxisAlignment: CrossAxisAlignment.start,
+        ),
+        gap(22),
+        pair(attendanceCard(true), attendanceCard(false)),
+        gap(),
+        if (timeIn != null) ...[
+          PortalCard(
+            padding: 12,
+            child: Text(
+              timeOut == null
+                  ? 'Time-in recorded. Time out when your shift ends.'
+                  : 'Attendance status: ${currentAttendance?.status ?? 'pending'}.',
+              style: const TextStyle(color: amber, fontSize: 11),
+            ),
+          ),
+          gap(),
+        ],
+        LayoutBuilder(
+          builder: (_, c) {
+            final dailyCard = ProgressCard(
+              title: 'Daily',
+              hours: daily,
+              total: dailyTarget,
+              compact: true,
+            );
+            final albumCard = PortalCard(
+              padding: 0,
+              radius: 17,
+              glow: true,
+              child: Column(
                 children: [
-                   Expanded(
-                     flex: 67,
-                     child: ProgressCard(
-                      title: 'Daily',
-                      hours: daily,
-                      total: dailyTarget,
-                      compact: true,
+                  const Padding(
+                    padding: EdgeInsets.symmetric(vertical: 12),
+                    child: Text(
+                      'Documentation',
+                      style: TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w600,
+                      ),
                     ),
                   ),
-                  const SizedBox(width: 6),
-                  Expanded(flex: 33, child: albumCard),
+                  const Padding(
+                    padding: EdgeInsets.symmetric(vertical: 17),
+                    child: Icon(
+                      Icons.medical_services_outlined,
+                      color: green,
+                      size: 38,
+                    ),
+                  ),
+                  const Divider(height: 1, color: Color(0xFF555867)),
+                  TextButton(
+                    onPressed: album,
+                    style: TextButton.styleFrom(
+                      minimumSize: const Size(44, 34),
+                    ),
+                    child: const Text(
+                      'View Album',
+                      style: TextStyle(
+                        fontSize: 9,
+                        color: blue,
+                        decoration: TextDecoration.underline,
+                        decorationColor: blue,
+                      ),
+                    ),
+                  ),
                 ],
-              );
-      },
-    ),
-    gap(),
-    ProgressCard(title: 'Overall', hours: approved, total: assigned),
-    ],
-  ];
+              ),
+            );
+            return c.maxWidth < 330 || expandedText
+                ? Column(children: [dailyCard, gap(), albumCard])
+                : Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Expanded(
+                        flex: 67,
+                        child: ProgressCard(
+                          title: 'Daily',
+                          hours: daily,
+                          total: dailyTarget,
+                          compact: true,
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                      Expanded(flex: 33, child: albumCard),
+                    ],
+                  );
+          },
+        ),
+        gap(),
+        ProgressCard(title: 'Overall', hours: approved, total: assigned),
+      ],
+      if (record == null && serviceError == null && studentIdConfirmed)
+        const PortalCard(
+          padding: 20,
+          child: Center(
+            child: Caption('No active violation is assigned to this account.'),
+          ),
+        ),
+    ];
+  }
 
   Widget attendanceCard(bool entering) {
     final time = entering ? timeIn : timeOut;
-    final blocked = blockedByPriorViolation != null;
+    final blocked = serviceRecord == null || widget.state.recordsError != null;
     final enabled =
         !blocked &&
         (entering ? timeIn == null : timeIn != null && timeOut == null) &&
@@ -1628,21 +2027,19 @@ class _PortalState extends State<Portal> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-            Text(
-              time == null
-                  ? 'N/A'
-                  : '${time.month}/${time.day}/${time.year}',
-              style: const TextStyle(fontSize: 10, fontWeight: FontWeight.w600),
-            ),
+          Text(
+            time == null ? 'N/A' : '${time.month}/${time.day}/${time.year}',
+            style: const TextStyle(fontSize: 10, fontWeight: FontWeight.w600),
+          ),
           gap(6),
-            Text(
-              time == null
-                  ? entering
-                        ? 'N/A'
-                        : 'N/A'
-                  : TimeOfDay.fromDateTime(time).format(context),
-              style: const TextStyle(fontSize: 10, fontWeight: FontWeight.w600),
-            ),
+          Text(
+            time == null
+                ? entering
+                      ? 'N/A'
+                      : 'N/A'
+                : TimeOfDay.fromDateTime(time).format(context),
+            style: const TextStyle(fontSize: 10, fontWeight: FontWeight.w600),
+          ),
           gap(6),
           Row(
             children: [
@@ -1696,37 +2093,65 @@ class _PortalState extends State<Portal> {
     );
   }
 
-  void album() => details(
-    'Attendance album',
-    Column(
-      children: [
-        if (inPhoto == null && outPhoto == null)
-          const Padding(
-            padding: EdgeInsets.all(24),
-            child: Column(
-              children: [
-                Icon(Icons.photo_library_outlined, size: 54, color: muted),
-                SizedBox(height: 14),
-                Caption(
-                  'No attendance photos yet. Use the live camera when you time in and time out.',
-                ),
-              ],
+  void album() {
+    final entries = serviceRecord?.attendance ?? const <MobileAttendance>[];
+    details(
+      'Attendance album',
+      Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          if (!entries.any(
+            (entry) => entry.hasTimeInPhoto || entry.hasTimeOutPhoto,
+          ))
+            const Caption(
+              'Attendance photos appear here after they are uploaded.',
             ),
-          ),
-        if (inPhoto != null) ...[
-          const Text('Time-in'),
-          const SizedBox(height: 10),
-          Image.file(File(inPhoto!), fit: BoxFit.contain),
-          const SizedBox(height: 16),
+          for (final entry in entries)
+            if (entry.hasTimeInPhoto || entry.hasTimeOutPhoto) ...[
+              Text(_dateLabel(entry.timeIn)),
+              if (entry.hasTimeInPhoto)
+                FutureBuilder<Uint8List>(
+                  future: api.attendancePhoto(entry.id, 'in'),
+                  builder: (context, snapshot) {
+                    final bytes = snapshot.data;
+                    if (snapshot.hasError) {
+                      return const Caption('Unable to load the time-in photo.');
+                    }
+                    if (bytes == null) {
+                      return const Padding(
+                        padding: EdgeInsets.all(12),
+                        child: Center(child: CircularProgressIndicator()),
+                      );
+                    }
+                    return Image.memory(bytes, fit: BoxFit.contain);
+                  },
+                ),
+              if (entry.hasTimeOutPhoto)
+                FutureBuilder<Uint8List>(
+                  future: api.attendancePhoto(entry.id, 'out'),
+                  builder: (context, snapshot) {
+                    final bytes = snapshot.data;
+                    if (snapshot.hasError) {
+                      return const Caption(
+                        'Unable to load the time-out photo.',
+                      );
+                    }
+                    if (bytes == null) {
+                      return const Padding(
+                        padding: EdgeInsets.all(12),
+                        child: Center(child: CircularProgressIndicator()),
+                      );
+                    }
+                    return Image.memory(bytes, fit: BoxFit.contain);
+                  },
+                ),
+              if (entry.reviewNote.isNotEmpty) Caption(entry.reviewNote),
+              const Divider(height: 28),
+            ],
         ],
-        if (outPhoto != null) ...[
-          const Text('Time-out'),
-          const SizedBox(height: 10),
-          Image.file(File(outPhoto!), fit: BoxFit.contain),
-        ],
-      ],
-    ),
-  );
+      ),
+    );
+  }
 
   List<Widget> journal() => [
     Padding(
@@ -1960,21 +2385,35 @@ class _PortalState extends State<Portal> {
                 const SizedBox(height: 20),
                 FilledButton(
                   onPressed: () async {
-                    if (!form.currentState!.validate()) return;
-                    final firstRecord = violationRecords.isNotEmpty
-                        ? violationRecords.first
-                        : null;
-                    if (firstRecord != null) {
+                    if (form.currentState?.validate() != true) return;
+                    final record = serviceRecord;
+                    if (record != null) {
                       final result = await api.journal(
-                        assignmentId: firstRecord.id,
-                        module: 'module_1',
-                        answer: reflection.text.trim(),
+                        assignmentId: record.id,
+                        module: 1,
+                        answer:
+                            'Tasks completed: ${tasks.text.trim()}\n'
+                            'Reported hours: ${hours.text.trim()}\n\n'
+                            'Reflection: ${reflection.text.trim()}',
                       );
                       if (!mounted) return;
                       if (!result.ok) {
-                        notice(context, 'Journal saved locally; server submit failed.');
+                        notice(
+                          context,
+                          result.message ?? 'Unable to submit the journal.',
+                        );
+                        return;
                       }
+                      await widget.state.refreshRecords();
+                      if (!mounted) return;
+                    } else {
+                      notice(
+                        context,
+                        'No active violation is assigned to this account.',
+                      );
+                      return;
                     }
+                    if (!mounted || !sheet.mounted) return;
                     setState(() {
                       taskDraft = tasks.text.trim();
                       hoursDraft = hours.text.trim();
@@ -1984,9 +2423,7 @@ class _PortalState extends State<Portal> {
                     Navigator.pop(sheet);
                     notice(
                       context,
-                      firstRecord == null
-                          ? 'Journal draft saved locally.'
-                          : 'Journal submitted for supervisor verification.',
+                      'Journal submitted for supervisor verification.',
                     );
                   },
                   child: const Text('Submit for supervisor verification'),
@@ -2032,22 +2469,30 @@ class _PortalState extends State<Portal> {
                   ),
           ),
           gap(24),
-              Wrap(
+          Wrap(
             spacing: 23,
             runSpacing: 8,
             crossAxisAlignment: WrapCrossAlignment.center,
             children: [
               OutlinedButton.icon(
-                onPressed: changePhoto,
-                icon: const Icon(Icons.add_a_photo_outlined, size: 16),
-                label: const Text(
-                  'Change Photo',
-                  style: TextStyle(fontSize: 10),
+                onPressed: profilePhotoBusy ? null : changePhoto,
+                icon: profilePhotoBusy
+                    ? const SizedBox.square(
+                        dimension: 14,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : const Icon(Icons.add_a_photo_outlined, size: 16),
+                label: Text(
+                  profilePhotoBusy ? 'Saving...' : 'Change Photo',
+                  style: const TextStyle(fontSize: 10),
                 ),
               ),
               if (violationRecords.isNotEmpty)
                 Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 8),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 8,
+                  ),
                   decoration: BoxDecoration(
                     color: const Color(0xFFBD0000),
                     borderRadius: BorderRadius.circular(4),
@@ -2090,8 +2535,14 @@ class _PortalState extends State<Portal> {
           heading('PERSONAL INFORMATION'),
           gap(13),
           row('Full Name', profileName),
-          row('University Email', profileEmail.isNotEmpty ? profileEmail : 'Not provided'),
-           row('Mobile Number', profilePhone.isNotEmpty ? profilePhone : 'Not provided'),
+          row(
+            'University Email',
+            profileEmail.isNotEmpty ? profileEmail : 'Not provided',
+          ),
+          row(
+            'Mobile Number',
+            profilePhone.isNotEmpty ? profilePhone : 'Not provided',
+          ),
           row('Address', 'Not provided'),
           const Divider(thickness: 2),
           gap(7),
@@ -2113,10 +2564,19 @@ class _PortalState extends State<Portal> {
         children: [
           heading('ACADEMIC INFORMATION'),
           gap(21),
-          row('Program', profileCourse.isNotEmpty ? profileCourse : 'Not provided'),
-          row('Year Level', profileYearLevel.isNotEmpty ? profileYearLevel : 'Not provided'),
-          row('Academic Year', '2026–2027'),
-           row('Semester', semester.isNotEmpty ? semester : 'Not provided'),
+          row(
+            'Program',
+            profileCourse.isNotEmpty ? profileCourse : 'Not provided',
+          ),
+          row(
+            'Year Level',
+            profileYearLevel.isNotEmpty ? profileYearLevel : 'Not provided',
+          ),
+          row(
+            'Academic Year',
+            academicYear.isEmpty ? 'Not provided' : academicYear,
+          ),
+          row('Semester', semester.isNotEmpty ? semester : 'Not provided'),
           const Divider(thickness: 2),
           gap(7),
           const Caption('Academic information is read only.', size: 10.5),
@@ -2140,7 +2600,12 @@ class _PortalState extends State<Portal> {
                   child: Row(
                     children: [
                       Expanded(child: Caption(record.number, size: 11)),
-                      Text(record.offense.isNotEmpty ? record.offense : 'Minor Offense', style: TextStyle(fontSize: 11)),
+                      Text(
+                        record.offense.isNotEmpty
+                            ? record.offense
+                            : 'Minor Offense',
+                        style: TextStyle(fontSize: 11),
+                      ),
                     ],
                   ),
                 ),
@@ -2161,31 +2626,33 @@ class _PortalState extends State<Portal> {
         style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
       ),
       gap(9),
-       Caption('${profileCourse.isNotEmpty ? profileCourse : ''} · ${profileYearLevel.isNotEmpty ? profileYearLevel : ''}', size: 10.5),
+      Caption(
+        '${profileCourse.isNotEmpty ? profileCourse : ''} · ${profileYearLevel.isNotEmpty ? profileYearLevel : ''}',
+        size: 10.5,
+      ),
       gap(6),
       Caption('Student ID: ${profileStudentId}', size: 10.5),
       gap(13),
       const SizedBox(width: 127, child: Divider(thickness: 2)),
       gap(13),
-        Caption(
-           '${academicYear.isNotEmpty ? academicYear : ''} · ${semester.isNotEmpty ? semester : ''}',
-          size: 9.5,
-        ),
+      Caption(
+        '${academicYear.isNotEmpty ? academicYear : ''} · ${semester.isNotEmpty ? semester : ''}',
+        size: 9.5,
+      ),
     ],
   );
 
   Future<void> editProfile() async {
+    final canSetStudentId = profileStudentId.trim().isEmpty;
     final controllers = [
-       profileName,
-       profileEmail,
-       profilePhone,
-       'Not provided',
+      profileName,
+      profilePhone,
+      if (canSetStudentId) '',
     ].map((text) => TextEditingController(text: text)).toList();
     final labels = [
       'Full name',
-      'University email',
       'Mobile number',
-      'Address',
+      if (canSetStudentId) 'Student ID',
     ];
     final form = GlobalKey<FormState>();
     await showDialog<void>(
@@ -2203,15 +2670,17 @@ class _PortalState extends State<Portal> {
                     padding: const EdgeInsets.only(bottom: 14),
                     child: TextFormField(
                       controller: controllers[i],
-                      decoration: InputDecoration(labelText: labels[i]),
+                      decoration: InputDecoration(
+                        labelText: i == 0 ? '${labels[i]} *' : labels[i],
+                      ),
                       validator: (v) {
-                        if (v == null || v.trim().isEmpty) {
+                        if (i == 0 && (v == null || v.trim().isEmpty)) {
                           return '${labels[i]} is required';
                         }
-                        if (i == 1 &&
-                            !RegExp(r'^[^\s@]+@[^\s@]+\.[^\s@]+$')
-                                .hasMatch(v.trim())) {
-                          return 'Enter a valid email address';
+                        if (canSetStudentId &&
+                            i == 2 &&
+                            (v == null || v.trim().isEmpty)) {
+                          return 'Student ID is required';
                         }
                         return null;
                       },
@@ -2226,29 +2695,30 @@ class _PortalState extends State<Portal> {
             onPressed: () => Navigator.pop(dialog),
             child: const Text('Cancel'),
           ),
-           FilledButton(
-             onPressed: () async {
-               if (!form.currentState!.validate()) return;
-               Navigator.pop(dialog);
-               final result = await api.updateProfile(
-                 name: controllers[0].text.trim(),
-                 email: controllers[1].text.trim(),
-                 phone: controllers[2].text.trim(),
-                 course: profileCourse,
-                 yearLevel: profileYearLevel,
-               );
-               if (!mounted) return;
-               if (result.ok) {
-                 widget.state.profile = result;
-                 widget.state.update();
-                 setState(() {});
-                 notice(context, 'Profile updated.');
-               } else {
-                 notice(context, result.error ?? 'Unable to update profile.');
-               }
-             },
-             child: const Text('Save'),
-           ),
+          FilledButton(
+            onPressed: () async {
+              if (form.currentState?.validate() != true) return;
+              Navigator.pop(dialog);
+              final result = await api.updateProfile(
+                name: controllers[0].text.trim(),
+                email: profileEmail,
+                phone: controllers[1].text.trim(),
+                studentId: canSetStudentId ? controllers[2].text.trim() : null,
+                course: profileCourse,
+                yearLevel: profileYearLevel,
+              );
+              if (!mounted) return;
+              if (result.ok) {
+                widget.state.profile = result;
+                widget.state.update();
+                setState(() {});
+                notice(context, 'Profile updated.');
+              } else {
+                notice(context, result.error ?? 'Unable to update profile.');
+              }
+            },
+            child: const Text('Save'),
+          ),
         ],
       ),
     );
@@ -2267,27 +2737,19 @@ class _PortalState extends State<Portal> {
         children: [
           heading('NOTIFICATION PREFERENCES'),
           gap(31),
-          for (var i = 0; i < 3; i++) ...[
+          for (var i = 0; i < 2; i++) ...[
             Padding(
               padding: const EdgeInsets.symmetric(vertical: 12),
               child: Row(
                 children: [
                   Icon(
-                    [
-                      Icons.notifications_none_rounded,
-                      Icons.chat_outlined,
-                      Icons.mail_outline,
-                    ][i],
+                    [Icons.notifications_none_rounded, Icons.mail_outline][i],
                     size: 30,
                   ),
                   const SizedBox(width: 23),
                   Expanded(
                     child: Text(
-                      [
-                        'Violation status updates',
-                        'SMS alerts',
-                        'Email alerts',
-                      ][i],
+                      ['In-app alerts', 'Email alerts'][i],
                       style: const TextStyle(
                         fontSize: 13,
                         fontWeight: FontWeight.w400,
@@ -2301,19 +2763,30 @@ class _PortalState extends State<Portal> {
                     child: Transform.scale(
                       scale: .7,
                       child: Switch(
-                        value: true,
+                        value: i == 0
+                            ? widget.state.profile?.inAppNotifications ?? true
+                            : widget.state.profile?.emailNotifications ?? true,
                         activeThumbColor: Colors.white,
                         activeTrackColor: electric,
                         trackOutlineColor: const WidgetStatePropertyAll(
                           Colors.transparent,
                         ),
-                        onChanged: (_) {},
+                        onChanged: updatingPreferences
+                            ? null
+                            : (value) => _savePreferences(
+                                inApp: i == 0 ? value : null,
+                                email: i == 1 ? value : null,
+                              ),
                       ),
                     ),
                   ),
                   const SizedBox(width: 7),
-                  const Text(
-                    'ON',
+                  Text(
+                    (i == 0
+                            ? widget.state.profile?.inAppNotifications ?? true
+                            : widget.state.profile?.emailNotifications ?? true)
+                        ? 'ON'
+                        : 'OFF',
                     style: const TextStyle(
                       fontSize: 14,
                       fontWeight: FontWeight.w400,
@@ -2322,7 +2795,7 @@ class _PortalState extends State<Portal> {
                 ],
               ),
             ),
-            if (i < 2) const Divider(),
+            if (i < 1) const Divider(),
           ],
           gap(8),
         ],
@@ -2349,10 +2822,6 @@ class _PortalState extends State<Portal> {
                   crossAxisAlignment: WrapCrossAlignment.center,
                   children: [
                     const Text('Password', style: TextStyle(fontSize: 15)),
-                    Caption(
-                      'Last changed ${profileUpdatedAt != null ? profileUpdatedAt!.substring(0, 10) : 'Not available'}',
-                      size: 10.5,
-                    ),
                   ],
                 ),
               ),
@@ -2372,9 +2841,11 @@ class _PortalState extends State<Portal> {
                 ),
               ),
               const SizedBox(width: 8),
-              Text(
-                profileTwoFactor == true ? 'ENABLED' : 'DISABLED',
-                style: TextStyle(color: profileTwoFactor == true ? green : muted, fontSize: 10.5),
+              Switch(
+                value: profileTwoFactor ?? false,
+                onChanged: updatingPreferences
+                    ? null
+                    : (value) => _savePreferences(twoFactor: value),
               ),
             ],
           ),
@@ -2385,28 +2856,139 @@ class _PortalState extends State<Portal> {
               runSpacing: 8,
               children: [
                 OutlinedButton(
-                  onPressed: () => details(
-                    'Change password',
-                    const Text(
-                      'Password changes require a connected account service. The displayed last-changed date is sample data.',
-                    ),
-                  ),
+                  onPressed: _changePassword,
                   child: const Text('CHANGE PASSWORD'),
-                ),
-                OutlinedButton(
-                  onPressed: () => details(
-                    'Manage security',
-                    const Text(
-                      'The enabled status is a design preview. Two-step verification and session management require connected account services.',
-                    ),
-                  ),
-                  child: const Text('MANAGE SECURITY'),
                 ),
               ],
             ),
           ),
-         ],
-       ),
-     ),
-   ];
+        ],
+      ),
+    ),
+  ];
+
+  Future<void> _savePreferences({
+    bool? email,
+    bool? inApp,
+    bool? twoFactor,
+  }) async {
+    if (updatingPreferences) return;
+    setState(() => updatingPreferences = true);
+    final result = await api.updateSettings(
+      emailNotifications: email,
+      inAppNotifications: inApp,
+      twoFactor: twoFactor,
+    );
+    if (!mounted) return;
+    if (result.ok) {
+      final refreshed = await api.profile();
+      if (!mounted) return;
+      if (refreshed.ok) widget.state.profile = refreshed;
+      notice(context, 'Settings saved.');
+    } else {
+      notice(context, result.message ?? 'Unable to save settings.');
+    }
+    setState(() => updatingPreferences = false);
+  }
+
+  Future<void> _changePassword() async {
+    final current = TextEditingController();
+    final password = TextEditingController();
+    final confirmation = TextEditingController();
+    final form = GlobalKey<FormState>();
+    String? error;
+    var busy = false;
+    final changed = await showDialog<bool>(
+      context: context,
+      barrierDismissible: false,
+      builder: (dialog) => StatefulBuilder(
+        builder: (dialog, refresh) => AlertDialog(
+          title: const Text('Change password'),
+          content: Form(
+            key: form,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                TextFormField(
+                  controller: current,
+                  obscureText: true,
+                  decoration: const InputDecoration(
+                    labelText: 'Current password *',
+                  ),
+                  validator: (value) => value == null || value.isEmpty
+                      ? 'Enter your current password.'
+                      : null,
+                ),
+                gap(12),
+                TextFormField(
+                  controller: password,
+                  obscureText: true,
+                  decoration: const InputDecoration(
+                    labelText: 'New password *',
+                  ),
+                  validator: (value) => (value?.length ?? 0) < 10
+                      ? 'Enter at least 10 characters.'
+                      : null,
+                ),
+                gap(12),
+                TextFormField(
+                  controller: confirmation,
+                  obscureText: true,
+                  decoration: const InputDecoration(
+                    labelText: 'Confirm new password *',
+                  ),
+                  validator: (value) =>
+                      value != password.text ? 'Passwords must match.' : null,
+                ),
+                if (error != null) ...[
+                  gap(),
+                  Text(
+                    error ?? 'Unable to update settings.',
+                    style: TextStyle(color: Theme.of(dialog).colorScheme.error),
+                  ),
+                ],
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: busy ? null : () => Navigator.pop(dialog),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: busy
+                  ? null
+                  : () async {
+                      if (form.currentState?.validate() != true) return;
+                      refresh(() {
+                        busy = true;
+                        error = null;
+                      });
+                      final result = await api.updateSettings(
+                        currentPassword: current.text,
+                        password: password.text,
+                        passwordConfirmation: confirmation.text,
+                      );
+                      if (!dialog.mounted) return;
+                      if (result.ok) {
+                        Navigator.pop(dialog, true);
+                      } else {
+                        refresh(() {
+                          busy = false;
+                          error = result.message;
+                        });
+                      }
+                    },
+              child: Text(busy ? 'Saving...' : 'Save'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (changed == true && mounted) notice(context, 'Password changed.');
+    await Future<void>.delayed(const Duration(milliseconds: 300));
+    current.dispose();
+    password.dispose();
+    confirmation.dispose();
+  }
 }
